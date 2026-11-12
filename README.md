@@ -1,6 +1,6 @@
 # Finance CLI
 
-A simple personal finance tracking command-line utility.
+A simple personal finance tracking command-line utility with a market-intelligence suite.
 
 ## Install
 
@@ -24,9 +24,40 @@ finance list
 finance summary
 ```
 
+### Market intelligence
+
+```bash
+finance quote SPY                 # market quotes
+finance price SPY                 # price history & indicators
+
+finance alert add SCHD above 40   # price alerts (list/check/rm)
+finance insider JPM               # insider + congressional trades
+finance scan                      # chart setups across portfolio + SPY
+finance entry SCHD                # WHEN/HOW entry card for a setup
+finance odds SPY                  # time-machine base rates for the current state
+finance earnings JPM              # surprise history, revisions, blackout
+finance exit JPM                  # staged exit plan (trailing stop, scale-outs)
+finance risk                      # portfolio heat, VaR, concentration
+finance budget --cash 1000        # monthly burn / savings rate / runway
+finance trials                    # paper feature-trial scoreboard
+```
+
+Paper trading: dark horses stage to the paper ledger (`finance hunt --stage-paper`);
+feature trials open automatically only for qualified candidates that also show a
+scanner setup (tagged `feature_trial`, never influencing real sizing).
+
+### Daily briefing
+
+`scripts/daily_review.py` (Task Scheduler) writes `daily_reports/latest.txt`:
+macro regime, sector rotation, prune list, dark-horse hunt, portfolio health
+(ATR stops + exit plans), chart setups with odds, risk dashboard (heat/VaR),
+earnings heads-up, alerts, and feature trials. Each section renders only when
+it has content and fails in isolation; `--no-hunt/--no-scan/--no-risk/--no-trials`
+disable optional sections.
+
 ## Development
 
-Run tests with pytest:
+Run tests with pytest (fully offline):
 
 ```bash
 python -m pytest

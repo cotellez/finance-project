@@ -65,3 +65,38 @@ def test_mark_to_market_missing_price_raises(tmp_path):
     pt.paper_buy("NVDA", 100.0, 5.0, db_path=ledger)
     with pytest.raises(ValueError, match="Missing current price"):
         pt.paper_mark_to_market({}, db_path=ledger)
+
+
+def test_paper_buy_records_source_and_note_tags(tmp_path):
+    ledger = tmp_path / "shadow.json"
+    fill = pt.paper_buy(
+        "ABC", 50.0, 2.0, db_path=ledger,
+        source="feature_trial", note="breakout_retest | zone 49-50 stop 47",
+    )
+    assert fill["source"] == "feature_trial"
+    assert "breakout_retest" in fill["note"]
+    ledger_data = pt.load_ledger(ledger)
+    pos = ledger_data["positions"]["ABC"]
+    assert pos["source"] == "feature_trial"
+    assert "breakout_retest" in pos["note"]
+    assert ledger_data["fills"][0]["source"] == "feature_trial"
+
+
+def test_paper_buy_untagged_backward_compatible(tmp_path):
+    ledger = tmp_path / "shadow.json"
+    fill = pt.paper_buy("XYZ", 50.0, 2.0, db_path=ledger)
+    assert "source" not in fill and "note" not in fill
+    ledger_data = pt.load_ledger(ledger)
+    assert "source" not in ledger_data["positions"]["XYZ"]
+
+
+def test_position_tags_survive_roundtrip_and_mark(tmp_path):
+    ledger = tmp_path / "shadow.json"
+    pt.paper_buy("ABC", 50.0, 2.0, db_path=ledger, source="feature_trial", note="test")
+    # Reload/save cycle must not strip tags (load_ledger tolerates extra keys)
+    data = pt.load_ledger(ledger)
+    pt.save_ledger(data, ledger)
+    pos = pt.load_ledger(ledger)["positions"]["ABC"]
+    assert pos["source"] == "feature_trial"
+    res = pt.paper_mark_to_market({"ABC": 55.0}, db_path=ledger)
+    assert res["positions"][0]["pnl"] == pytest.approx(10.0)

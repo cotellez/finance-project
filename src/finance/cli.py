@@ -26,6 +26,8 @@ from finance.memory import (
 )
 from finance.stock_data import fetch_daily
 from finance.indicators import analyze_market_data
+from finance.alerts import add_alert, list_alerts, remove_alert, check_alerts
+from finance.insider_tracker import insider_report
 from finance.portfolio import (
     load_portfolio,
     add_position,
@@ -202,6 +204,456 @@ def handle_summary(args, db_path: Path | None = None) -> int:
     print(f"Total Expense: ${summary['total_expense']:.2f}")
     print(f"Net Balance:   ${summary['balance']:.2f}")
     print(f"Transactions:  {summary['count']}")
+    return 0
+
+
+# Alert CLI handlers
+def handle_alert_add(args) -> int:
+    try:
+        alert = add_alert(args.symbol, args.direction, args.price, note=args.note, expires=args.expires)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    push_context(f"Added {args.direction} alert on {alert['symbol']} @ ${alert['price']:.2f}")
+    print(f"Alert #{alert['id']} added: {alert['symbol']} {alert['direction']} ${alert['price']:.2f}")
+    if alert.get("note"):
+        print(f"Note: {alert['note']}")
+    return 0
+
+
+def handle_alert_list(args) -> int:
+    alerts = list_alerts(include_triggered=args.all)
+    if not alerts:
+        print("No alerts." + ("" if args.all else " (use --all to include triggered)"))
+        return 0
+    print(f"{'ID':<4} | {'Symbol':<8} | {'Dir':<5} | {'Target':<10} | {'Status':<12} | Note")
+    print("-" * 68)
+    for a in alerts:
+        if a.get("triggered"):
+            status = f"TRIGGERED @ {a['triggered_price']:.2f}"
+        else:
+            status = f"active (exp {a['expires']})" if a.get("expires") else "active"
+        print(f"{a['id']:<4} | {a['symbol']:<8} | {a['direction']:<5} | {a['price']:<10.2f} | {status:<12} | {a.get('note', '')}")
+    return 0
+
+
+def handle_alert_check(args) -> int:
+    try:
+        res = check_alerts()
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    for e in res["errors"]:
+        print(f"[error] {e['symbol']} alert #{e['alert_id']}: {e['error']}", file=sys.stderr)
+    for x in res["expired"]:
+        print(f"expired: #{x['id']} {x['symbol']} {x['direction']} ${x['price']:.2f} (dropped)")
+    if res["triggered"]:
+        for t in res["triggered"]:
+            note = f" ({t['note']})" if t.get("note") else ""
+            print(f"TRIGGERED #{t['id']} {t['symbol']} {t['direction']} ${t['price']:.2f} - now ${t['triggered_price']:.2f}{note}")
+    else:
+        print(f"No triggers. {len(res['still_active'])} alert(s) still active.")
+    push_context(f"Checked price alerts: {len(res['triggered'])} triggered")
+    return 0
+
+
+def handle_alert_remove(args) -> int:
+    try:
+        removed = remove_alert(args.id)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    if removed is None:
+        print(f"No alert with id {args.id}.")
+        return 1
+    print(f"Removed alert #{args.id} ({removed['symbol']} {removed['direction']} ${removed['price']:.2f})")
+    return 0
+
+
+def handle_insider(args) -> int:
+    report = insider_report(args.symbol, include_congress=not args.no_congress)
+    symbol = report["symbol"]
+    print(f"=== Insider report: {symbol} ===")
+    print("Sources: public disclosures (yfinance + CapitolTrades). Research only - NOT financial advice.")
+    insiders = report["insiders"]
+    if insiders["status"] == "ok":
+        s = insiders["summary"]
+        print(
+            f"Company insiders: {s.get('rows_returned', 0)} recent rows | "
+            f"buys {s.get('buys', 0)} / sells {s.get('sells', 0)} | "
+            f"net shares (recent): {s.get('net_shares', 0):+,.0f}"
+        )
+        for t in insiders["recent"][:10]:
+            shares = f"{t['shares']:,.0f}" if t["shares"] is not None else "n/a"
+            print(f"  {t['date'][:10]} {t['type']:<14} {shares:>14} {t['insider'][:28]:<28} {t['title'][:24]}")
+    else:
+        print(f"Company insiders: unavailable ({insiders.get('error', 'no data')})")
+    congress = report.get("congress")
+    if congress:
+        if congress["status"] == "ok":
+            c = congress["summary"]
+            print(f"Congressional disclosures: {c['count']} recent | buys {c['buys']} / sells {c['sells']}")
+            for t in congress["trades"][:10]:
+                print(
+                    f"  {t['date'][:10]} {t['type']:<12} {t['politician'][:24]:<24} "
+                    f"{t['party']:<3} {t['chamber']:<6} {t['amount_range']}"
+                )
+        else:
+            print(f"Congressional disclosures: unavailable - {congress.get('note', '')}")
+    push_context(f"Ran insider report for {symbol}")
+    return 0
+
+
+# Chart scanner / entry timer CLI handlers
+def handle_scan(args) -> int:
+    from finance.triggers import scan_symbol
+
+    symbols = [s.upper() for s in args.symbols] if args.symbols else None
+    if not symbols:
+        try:
+            holdings = load_portfolio()
+            symbols = [p["symbol"] for p in holdings] + ["SPY"]
+        except Exception:
+            symbols = ["SPY"]
+    found = 0
+    print(f"=== Chart scan: {len(symbols)} symbol(s) ===")
+    for sym in symbols:
+        try:
+            res = scan_symbol(sym)
+        except Exception as e:
+            print(f"[error] {sym}: {e}", file=sys.stderr)
+            continue
+        setups = res["setups"]
+        if not setups["setups"]:
+            print(f"{sym:<8} no setup")
+            continue
+        m = setups["metrics"]
+        for name in setups["setups"]:
+            found += 1
+            print(f"{sym:<8} {name:<16} close {m['close']:<10} {setups['evidence'][name]}")
+    if found == 0:
+        print("(no setups detected)")
+    push_context(f"Chart-scanned {len(symbols)} symbol(s): {found} setup(s)")
+    return 0
+
+
+def handle_entry(args) -> int:
+    from finance.triggers import scan_symbol
+
+    try:
+        res = scan_symbol(args.symbol, portfolio_value=args.account, risk_pct=args.risk_pct)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    setups = res["setups"]
+    m = setups["metrics"]
+    print(f"=== Entry plan: {res['symbol']} ===")
+    print(f"As of {str(m['as_of'])[:10]} | close {m['close']} | RSI {m['rsi14']} | ATR {m['atr14']}")
+    print(f"Trend: SMA20 {m['sma20']} | SMA50 {m['sma50']} | SMA200 {m['sma200']}")
+    if not setups["setups"]:
+        print("No actionable setup detected; nothing timed. (Wait, don't force entries.)")
+        return 0
+    for p in res["plan"].get("plans", []):
+        print(f"\n[{p['setup']}] {p['action']}")
+        print(f"  Entry zone:    {p['zone'][0]:.2f} - {p['zone'][1]:.2f}")
+        print(f"  Stop:          {p['stop']:.2f}")
+        print(f"  Confirmation:  {p['confirmation']}")
+        print(f"  Invalidation:  {p['invalidation']}")
+        if "max_shares_at_mid" in p:
+            print(
+                f"  Sizing:        risk ${p['suggested_risk_dollars']:.2f} ({args.risk_pct:g}% of "
+                f"${args.account:,.0f}) -> max {p['max_shares_at_mid']} sh at zone mid"
+            )
+    if args.paper_stage:
+        from finance.hunter import stage_for_paper_trade
+
+        first = res["plan"]["plans"][0]
+        price = setups["metrics"]["close"]
+        try:
+            fill = stage_for_paper_trade(
+                res["symbol"],
+                price,
+                dollars=args.dollars,
+                source="feature_trial",
+                note=f"{first['setup']} | zone {first['zone'][0]:.2f}-{first['zone'][1]:.2f} stop {first['stop']:.2f}",
+            )
+            print(
+                f"\nStaged {res['symbol']} in paper trading ({args.dollars:.0f} budget, "
+                f"tagged feature_trial): {fill.get('shares', '?')} sh @ {fill.get('price')}"
+            )
+        except Exception as e:
+            print(f"Paper staging failed: {e}", file=sys.stderr)
+            return 1
+    print("\nPlan only - never executes orders; gates & risk guardrails still govern real money.")
+    push_context(f"Built entry plan for {res['symbol']}")
+    return 0
+
+
+# Time machine (historical odds) CLI handler
+def handle_odds(args) -> int:
+    from finance.odds import HORIZONS, time_machine
+
+    horizons = (args.horizon,) if args.horizon else HORIZONS
+    try:
+        res = time_machine(args.symbol, horizons=horizons)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    state = res["state"]
+    print(f"=== Time machine: {res['symbol']} ===")
+    print(
+        f"Current state: trend {state['trend']} | RSI {state['rsi_bucket']} | "
+        f"vol regime {state['vol_regime']}"
+    )
+    print("Historical analogs (this symbol's own 5y history):")
+    for h in horizons:
+        s = res["odds"][str(h)]
+        label = f"h={h}d"
+        if not s["sufficient"]:
+            print(f"  {label:<8} insufficient analogs (n={s['n']} < 30)")
+            continue
+        print(
+            f"  {label:<8} n={s['n']:<4} win {s['win_rate']*100:5.1f}% | median {s['median']*100:+5.2f}% "
+            f"| p10 {s['p10']*100:+6.2f}% p90 {s['p90']*100:+6.2f}% | best {s['best']*100:+6.1f}% "
+            f"worst {s['worst']*100:+6.1f}%"
+        )
+    print("\nBase rates over the symbol's own past - NOT a prediction; gates still govern real money.")
+    push_context(f"Time machine odds for {res['symbol']}")
+    return 0
+
+
+# Budget manager CLI handler
+def handle_budget(args) -> int:
+    from finance.budget import KINDS, add_line, budget_summary, load_budget, remove_line
+
+    if args.budget_cmd in ("add", "rm"):
+        try:
+            if args.budget_cmd == "add":
+                if args.kind not in KINDS:
+                    print(f"Error: kind must be one of {KINDS}.", file=sys.stderr)
+                    return 1
+                entry = add_line(args.kind, args.name, args.amount)
+                print(f"Added {args.kind} '{entry['name']}' = ${entry['amount']:,.2f}/mo")
+            else:
+                removed = None
+                for kind in KINDS:
+                    removed = remove_line(kind, args.name)
+                    if removed:
+                        break
+                if removed:
+                    print(f"Removed {kind} '{removed['name']}' (${removed['amount']:,.2f}/mo)")
+                else:
+                    print(f"No line named '{args.name}' found.")
+            return 0
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            return 1
+
+    data = load_budget()
+    cash = args.cash
+    s = budget_summary(data, cash=cash)
+    print("=== Budget (monthly) ===")
+    if data["incomes"]:
+        for e in sorted(data["incomes"], key=lambda x: -float(x["amount"])):
+            print(f"  income : {e['name']:<28} ${e['amount']:>10,.2f}")
+    else:
+        print("  (no income lines)")
+    if data["expenses"]:
+        for e in sorted(data["expenses"], key=lambda x: -float(x["amount"])):
+            print(f"  expense: {e['name']:<28} ${e['amount']:>10,.2f}")
+    else:
+        print("  (no expense lines)")
+    print("-" * 42)
+    print(f"  Net monthly:      ${s['net_monthly']:>+12,.2f}")
+    if s["savings_rate"] is not None:
+        print(f"  Savings rate:      {s['savings_rate']*100:>11.1f}%")
+    else:
+        print("  Savings rate:           unknown")
+    if s["runway_months"] is not None:
+        print(f"  Runway:            {s['runway_months']:>11.1f} mo")
+    elif cash is not None and s["net_monthly"] >= 0:
+        print(f"  Runway:            accumulating (cash ${cash:,.0f})")
+    else:
+        print("  Runway:            unknown (pass --cash)")
+    for w in s["warnings"]:
+        print(f"  WARN: {w}")
+    push_context("Ran budget summary")
+    return 0
+
+
+# Exit planner & portfolio risk manager CLI handlers
+def handle_exit(args) -> int:
+    from finance.exits import exit_plan
+    from finance.portfolio import load_portfolio
+    from finance.stock_data import fetch_daily
+
+    shares, cost = args.shares, args.cost
+    if shares is None or cost is None:
+        try:
+            pos = next((p for p in load_portfolio() if p["symbol"].upper() == args.symbol.upper()), None)
+        except Exception as e:
+            print(f"Error loading portfolio: {e}", file=sys.stderr)
+            return 1
+        if pos is None:
+            print(f"Error: {args.symbol} is not in the portfolio; pass --shares and --cost.", file=sys.stderr)
+            return 1
+        shares, cost = pos["shares"], pos["cost_basis"]
+    try:
+        df = fetch_daily(args.symbol, period="1y")
+        plan = exit_plan(df, shares=shares, cost_basis=cost, atr_multiple=args.atr)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    print(f"=== Exit plan: {args.symbol.upper()} ({shares:g} sh @ ${cost:,.2f}) ===")
+    print(f"Price {plan['price']:.2f} | P/L ${plan['unrealized_pl']:+,.2f} | state: {plan['state']}")
+    print(f"ATR14 {plan['atr14']} | trailing stop {plan['stop']} | open risk ${plan['open_risk_dollars']:,.2f}")
+    if plan["stop_breached"]:
+        print("  !! Price is BELOW the ratcheted stop - hard invalidation condition is active.")
+    if plan["r_multiple"] is not None:
+        print(f"Position is at {plan['r_multiple']:.2f}R (risk units locked in so far)")
+    for t in plan["scale_outs"]:
+        print(f"  Scale-out: sell {t['sell_shares']:g} sh at {t['trigger']:.2f}  ({t['note']})")
+    print(f"  Runner:    sell {plan['runner']['sell_shares']:g} sh - {plan['runner']['note']}")
+    print(f"Action: {plan['action']}")
+    for r in plan["rules"]:
+        print(f"  RULE: {r}")
+    push_context(f"Built exit plan for {args.symbol.upper()}")
+    return 0
+
+
+def handle_risk(args) -> int:
+    from finance.exits import portfolio_risk
+    from finance.portfolio import load_portfolio
+    from finance.stock_data import fetch_daily
+
+    try:
+        holdings = load_portfolio()
+    except Exception as e:
+        print(f"Error loading portfolio: {e}", file=sys.stderr)
+        return 1
+    if not holdings:
+        print("Portfolio is empty; nothing to assess.")
+        return 0
+    frames = {}
+    for h in holdings:
+        sym = h["symbol"].upper()
+        try:
+            frames[sym] = fetch_daily(sym, period="1y")
+        except Exception as e:
+            print(f"Error fetching {sym}: {e}", file=sys.stderr)
+            return 1
+    try:
+        risk = portfolio_risk(holdings, frames)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    print("=== Portfolio risk ===")
+    print(f"Book value: ${risk['total_value']:,.2f} | as of {risk['as_of'][:10]}")
+    for p in risk["positions"]:
+        print(
+            f"  {p['symbol']:<6} weight {p['weight']*100:5.1f}% | stop {p['stop']:>9.2f} | "
+            f"open risk ${p['open_risk_dollars']:>8,.2f} ({p['open_risk_pct']:.2f}%)"
+        )
+    print(f"Portfolio heat: {risk['portfolio_heat_pct']:.2f}% (cap {risk['heat_cap_pct']:g}%)")
+    print(f"95% daily VaR: {risk['var95_daily']*100:.2f}% = ${risk['var95_daily_dollars']:,.2f}")
+    for w in risk["warnings"]:
+        print(f"  WARN: {w}")
+    push_context("Ran portfolio risk assessment")
+    return 0
+
+
+# Earnings analyst CLI handler
+def handle_earnings(args) -> int:
+    from finance.earnings import earnings_report
+
+    try:
+        report = earnings_report(args.symbol)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    s, r = report["surprises"], report["revisions"]
+    print(f"=== Earnings analyst: {report['symbol']} ===")
+    streak_note = (
+        f"{s['streak']:+d} in a row ({'beats' if s['streak'] > 0 else 'misses'})"
+        if s["streak"] != 0
+        else "no active streak"
+    )
+    print(
+        f"Surprises ({s['quarters']} qtrs): beats {s['beats']} / misses {s['misses']} "
+        f"(rate {s['beat_rate']*100:.0f}%) | streak: {streak_note} | avg surprise {s['avg_surprise_pct']*100:+.1f}%"
+    )
+    for row in s["rows"]:
+        pct = f"{row['surprise_pct']:+.1f}%" if row["surprise_pct"] is not None else "n/a"
+        print(f"  {row['quarter'][:10]:<12} est {row['estimate']:>8.2f}  act {row['actual']:>8.2f}  {pct:>7}")
+    print(f"Revision trend (90d): {r['verdict']} (ups {r['ups']} / downs {r['downs']})")
+    for rev in r["revisions"]:
+        pct = f"{rev['change_pct']:+.1f}%" if rev["change_pct"] is not None else "n/a"
+        print(f"  {rev['horizon']:<8} now {rev['now']:>8.2f}  90d-ago {rev['past_90d']:>8.2f}  {pct:>7} ({rev['direction']})")
+    if report["next_earnings_date"]:
+        print(f"Next earnings: {report['next_earnings_date']}")
+        b = report["blackout"] or {}
+        if b.get("in_blackout"):
+            print("  Status: IN earnings blackout window (check_earnings_blackout).")
+        else:
+            print("  Status: outside the 5-day blackout window.")
+    else:
+        print("Next earnings: unknown")
+    print("\nReport only - not advice; blackout gates & risk guardrails still govern real money.")
+    push_context(f"Earnings analyst report for {report['symbol']}")
+    return 0
+
+
+# Feature-trial scoreboard CLI handler
+def handle_trials(args) -> int:
+    from finance.paper_trading import load_ledger
+    from finance.stock_data import fetch_daily
+
+    try:
+        ledger = load_ledger()
+    except Exception as e:
+        print(f"Error loading paper ledger: {e}", file=sys.stderr)
+        return 1
+    trial_positions = {
+        sym: pos
+        for sym, pos in (ledger.get("positions") or {}).items()
+        if pos.get("source") == "feature_trial"
+    }
+    trial_fills = [f for f in ledger.get("fills", []) if f.get("source") == "feature_trial"]
+    if not trial_positions and not trial_fills:
+        print("No feature trials on record. Trials open automatically when a qualified")
+        print("dark horse also shows a scanner setup, or manually: finance entry SYM --paper-stage")
+        return 0
+    print("=== Feature-trial scoreboard (paper 2A; never informs real sizing) ===")
+    closed, open_rows = [], []
+    for sym, pos in sorted(trial_positions.items()):
+        try:
+            df = fetch_daily(sym)
+            price = float(df["adjusted_close"].iloc[-1])
+        except Exception:
+            price = None
+        entry_price = pos.get("avg_price")
+        pl = None if price is None else (price - entry_price) * pos["shares"]
+        pl_pct = None if price is None else (price / entry_price - 1) * 100 if entry_price else None
+        row = {
+            "symbol": sym,
+            "shares": pos["shares"],
+            "entry": entry_price,
+            "price": price,
+            "pl": pl,
+            "pl_pct": pl_pct,
+            "note": pos.get("note", ""),
+        }
+        (open_rows if pos["shares"] > 0 else closed).append(row)
+    for r in open_rows:
+        price_txt = f"{r['price']:.2f}" if r["price"] is not None else "n/a"
+        pl_txt = f"{r['pl']:+.2f} ({r['pl_pct']:+.1f}%)" if r["pl"] is not None else "n/a"
+        print(f"  OPEN  {r['symbol']:<6} {r['shares']:>10.4f} sh | entry {r['entry']:.2f} | now {price_txt} | P/L {pl_txt}")
+        if r["note"]:
+            print(f"        note: {r['note']}")
+    wins = sum(1 for r in closed if (r["pl"] or 0) > 0)
+    print(f"\nOpen: {len(open_rows)} | closed: {len(closed)} (wins {wins}) | BUY fills tagged: {len(trial_fills)}")
+    print(f"Cash in paper account: ${ledger.get('cash', 0):,.2f}")
+    push_context(f"Feature-trial scoreboard: {len(open_rows)} open, {len(closed)} closed")
     return 0
 
 
@@ -1344,9 +1796,30 @@ def handle_hunt(args) -> int:
         else:
             top = result["qualified"][0]
             price = top["momentum"]["close"]
+            source, note = "feature_trial", None
+            try:
+                from finance.triggers import detect_setups, entry_plan
+
+                df = fetch_daily(top["symbol"], period="2y")
+                setups = detect_setups(df)
+                if setups["setups"]:
+                    plan = entry_plan(df, setups)
+                    first = (plan.get("plans") or [{}])[0]
+                    zone = first.get("zone")
+                    note = (
+                        f"{setups['setups'][0]} | zone {zone[0]:.2f}-{zone[1]:.2f} stop {first.get('stop')}"
+                        if zone
+                        else str(setups["setups"][0])
+                    )
+                    print(f"Setup detected: {setups['setups'][0]} - tagging as feature_trial")
+                else:
+                    source = None  # plain 2A staging, not a feature trial
+            except Exception as e:
+                print(f"Setup scan skipped for staging: {e}")
+                source = None
             try:
                 ledger = stage_for_paper_trade(
-                    top["symbol"], price, dollars=args.dollars
+                    top["symbol"], price, dollars=args.dollars, source=source, note=note
                 )
                 shares = ledger.get("shares", "?") if isinstance(ledger, dict) else "?"
                 print(
@@ -1688,6 +2161,136 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ing_parser.add_argument("path", help="Path to the report file")
     ing_parser.set_defaults(func=handle_ingest)
+
+    # alert subcommand
+    alert_parser = subparsers.add_parser(
+        "alert", help="Price alerts: above/below threshold triggers"
+    )
+    alert_subparsers = alert_parser.add_subparsers(dest="alert_command", required=True)
+
+    al_add = alert_subparsers.add_parser("add", help="Add a price alert")
+    al_add.add_argument("symbol", help="Ticker symbol (e.g., SPY)")
+    al_add.add_argument("direction", choices=["above", "below"], help="Trigger direction")
+    al_add.add_argument("price", type=float, help="Threshold price")
+    al_add.add_argument("--note", default="", help="Optional note")
+    al_add.add_argument("--expires", default=None, help="Optional expiry date (YYYY-MM-DD)")
+    al_add.set_defaults(func=handle_alert_add)
+
+    al_list = alert_subparsers.add_parser("list", help="List alerts")
+    al_list.add_argument("--all", action="store_true", help="Include triggered alerts")
+    al_list.set_defaults(func=handle_alert_list)
+
+    al_check = alert_subparsers.add_parser(
+        "check", help="Evaluate un-triggered alerts against current prices"
+    )
+    al_check.set_defaults(func=handle_alert_check)
+
+    al_rm = alert_subparsers.add_parser("rm", help="Remove an alert by id")
+    al_rm.add_argument("id", type=int, help="Alert id")
+    al_rm.set_defaults(func=handle_alert_remove)
+
+    # insider subcommand
+    insider_parser = subparsers.add_parser(
+        "insider",
+        help="Insider & congressional trading report (research only, NOT financial advice)",
+    )
+    insider_parser.add_argument("symbol", help="Ticker symbol (e.g., NVDA)")
+    insider_parser.add_argument(
+        "--no-congress", action="store_true", help="Skip congressional disclosures"
+    )
+    insider_parser.set_defaults(func=handle_insider)
+
+    # scan subcommand (chart scanner)
+    scan_parser = subparsers.add_parser(
+        "scan", help="Chart scanner: detect setups (pullback/breakout/retest/washout)"
+    )
+    scan_parser.add_argument(
+        "symbols", nargs="*", default=None,
+        help="Symbols to scan (default: portfolio holdings + SPY)",
+    )
+    scan_parser.set_defaults(func=handle_scan)
+
+    # entry subcommand (entry timer)
+    entry_parser = subparsers.add_parser(
+        "entry", help="Entry timer: WHEN/HOW card for a symbol's detected setup"
+    )
+    entry_parser.add_argument("symbol", help="Ticker symbol")
+    entry_parser.add_argument(
+        "--account", type=float, default=None,
+        help="Account value for stop-out sizing (optional)",
+    )
+    entry_parser.add_argument(
+        "--risk-pct", type=float, default=1.0,
+        help="Max loss per stop-out as %% of account (default 1.0)",
+    )
+    entry_parser.add_argument(
+        "--paper-stage", action="store_true",
+        help="Stage the detected setup in paper trading (2A feature trial)",
+    )
+    entry_parser.add_argument(
+        "--dollars", type=float, default=100.0,
+        help="Paper budget for --paper-stage (default 100)",
+    )
+    entry_parser.set_defaults(func=handle_entry)
+
+    # odds subcommand (time machine)
+    odds_parser = subparsers.add_parser(
+        "odds", help="Time machine: historical forward returns for the current market state"
+    )
+    odds_parser.add_argument("symbol", help="Ticker symbol")
+    odds_parser.add_argument(
+        "--horizon", type=int, default=None, choices=[5, 10, 20, 63],
+        help="Show a single horizon (days); default shows all",
+    )
+    odds_parser.set_defaults(func=handle_odds)
+
+    # budget subcommand (with its own sub-subcommands)
+    budget_parser = subparsers.add_parser(
+        "budget", help="Budget manager: monthly income/expense ledger, burn, savings rate, runway"
+    )
+    budget_sub = budget_parser.add_subparsers(dest="budget_cmd")
+
+    budget_parser.add_argument("--cash", type=float, default=None, help="Cash on hand for runway math")
+    budget_parser.set_defaults(func=handle_budget)
+
+    budget_add = budget_sub.add_parser("add", help="Add (or upsert) an income or expense line")
+    budget_add.add_argument("kind", choices=list(("income", "expense")))
+    budget_add.add_argument("name", help="Line name, e.g. Salary or Rent")
+    budget_add.add_argument("amount", help="Monthly amount (e.g. 4200 or 1,500)")
+    budget_add.set_defaults(func=handle_budget)
+
+    budget_rm = budget_sub.add_parser("rm", help="Remove a line by name (income or expense)")
+    budget_rm.add_argument("name", help="Line name")
+    budget_rm.set_defaults(func=handle_budget)
+
+    # exit subcommand (exit planner)
+    exit_parser = subparsers.add_parser(
+        "exit", help="Exit planner: staged exit plan (trailing stop, scale-outs, invalidation)"
+    )
+    exit_parser.add_argument("symbol", help="Ticker symbol")
+    exit_parser.add_argument("--shares", type=float, default=None, help="Share count (default: portfolio)")
+    exit_parser.add_argument("--cost", type=float, default=None, help="Cost basis per share (default: portfolio)")
+    exit_parser.add_argument("--atr", type=float, default=3.0, help="ATR multiple for the stop (default 3.0)")
+    exit_parser.set_defaults(func=handle_exit)
+
+    # risk subcommand (portfolio risk manager)
+    risk_parser = subparsers.add_parser(
+        "risk", help="Risk manager: portfolio heat, per-position open risk, 95% VaR, caps"
+    )
+    risk_parser.set_defaults(func=handle_risk)
+
+    # earnings subcommand (earnings analyst)
+    earnings_parser = subparsers.add_parser(
+        "earnings", help="Earnings analyst: surprise history, revision trend, blackout status"
+    )
+    earnings_parser.add_argument("symbol", help="Ticker symbol")
+    earnings_parser.set_defaults(func=handle_earnings)
+
+    # trials subcommand (feature-trial scoreboard)
+    trials_parser = subparsers.add_parser(
+        "trials", help="Feature-trial scoreboard: paper entries tagged feature_trial"
+    )
+    trials_parser.set_defaults(func=handle_trials)
 
     return parser
 

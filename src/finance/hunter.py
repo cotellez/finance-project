@@ -341,11 +341,24 @@ def stage_for_paper_trade(
     price: float,
     dollars: float = 100.0,
     db_path=None,
+    source: str | None = None,
+    note: str | None = None,
 ) -> Dict[str, Any]:
-    """Stage a qualified candidate into the paper-trading ledger (2A gate)."""
+    """Stage a qualified candidate into the paper-trading ledger (2A gate).
+
+    ``source``/``note`` flow into paper_buy as provenance tags (e.g.
+    source='feature_trial' when the entry timer opened the position).
+    """
     if price <= 0 or dollars <= 0:
         raise ValueError("Price and dollars must be positive.")
     shares = round(dollars / price, 6)
     from finance.paper_trading import paper_buy
 
-    return paper_buy(symbol.upper().strip(), float(price), shares, db_path=db_path)
+    return paper_buy(
+        symbol.upper().strip(),
+        float(price),
+        shares,
+        db_path=db_path,
+        source=source,
+        note=note,
+    )
