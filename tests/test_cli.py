@@ -106,100 +106,74 @@ def test_watchlist_handlers_roundtrip(tmp_path, monkeypatch, capsys):
     assert "SANDBOX / TRAINING PREDICTION ONLY" in out
 
 
-def test_handle_trials_empty_ledger(monkeypatch, capsys):
-    from finance.cli import handle_trials
-    from finance import paper_trading as pt
+# --- Paper exit rails CLI ---
 
-    monkeypatch.setattr(
-        pt, "load_ledger", lambda *a, **k: {"cash": 2000.0, "positions": {}, "fills": []}
-    )
-    assert handle_trials(_Args()) == 0
-    out = capsys.readouterr().out
-    assert "No feature trials on record" in out
+def test_paper_rails_handler_reports_status(monkeypatch, capsys, tmp_path):
+    """The paper-rails command prints per-ticket status and manual rails."""
+    import json
 
+    from finance import cli as cli_mod
 
-def test_handle_trials_scoreboard(monkeypatch, capsys):
-    import pandas as pd
-    from finance.cli import handle_trials
-    from finance import paper_trading as pt
-    from finance import stock_data as sd
-
-    ledger = {
-        "cash": 1800.0,
-        "positions": {
-            "ABC": {
-                "shares": 2.0, "avg_price": 50.0,
-                "source": "feature_trial", "note": "breakout_retest | stop 47.00",
+    ledger = tmp_path / "paper_trading.json"
+    ledger.write_text(
+        json.dumps(
+            {
+                "cash": 1900.0,
+                "positions": {"AAA": {"shares": 1.0, "avg_price": 100.0}},
+                "fills": [
+                    {
+                        "ts": "2026-11-05T02:24:29+00:00",
+                        "action": "BUY",
+                        "symbol": "AAA",
+                        "price": 100.0,
+                        "shares": 1.0,
+                    }
+                ],
             }
-        },
-        "fills": [
-            {"ts": "2026-11-11", "action": "BUY", "symbol": "ABC", "price": 50.0,
-             "shares": 2.0, "source": "feature_trial", "note": "breakout_retest"},
-        ],
-    }
-    monkeypatch.setattr(pt, "load_ledger", lambda *a, **k: ledger)
-    frame = pd.DataFrame(
-        {"adjusted_close": [52.5]},
-        index=pd.bdate_range("2026-11-11", periods=1),
+        ),
+        encoding="utf-8",
     )
-    monkeypatch.setattr(sd, "fetch_daily", lambda sym, *a, **k: frame)
 
-    assert handle_trials(_Args()) == 0
-    out = capsys.readouterr().out
-    assert "Feature-trial scoreboard" in out
-    assert "OPEN  ABC" in out
-    assert "+5.0%" in out  # (52.5/50 - 1) * 100
-    assert "BUY fills tagged: 1" in out
+    def fake_evaluate(**kwargs):
+        return {
+            "cash": 1900.0,
+            "positions": [
+                {
+                    "symbol": "AAA",
+                    "shares": 1.0,
+                    "avg_price": 100.0,
+                    "price": 110.0,
+                    "stop": 95.0,
+                    "stop_breached": False,
+                    "market_value": 110.0,
+                    "pnl": 10.0,
+                    "pnl_pct": 10.0,
+                    "days_held": 7,
+                    "fast_veto_reasons": [],
+                    "fundamental_veto_reasons": [],
+                    "fundamentals_checked": True,
+                    "time_box_breached": False,
+                    "breaches": [],
+                    "status": "HOLD",
+                    "manual_rails": ["rail_3_sector_rotation"],
+                }
+            ],
+            "drops": [],
+            "time_box": [],
+            "holds": ["AAA"],
+            "errors": [],
+            "manual_rails": {"rail_3_sector_rotation": "Sector Bearish Rotation"},
+            "evaluated_at": "2026-11-12T00:00:00+00:00",
+        }
 
-
-def test_handle_entry_paper_stage(monkeypatch, capsys):
-    from finance.cli import handle_entry
-    from finance import triggers as tg
-    from finance import hunter as hu
-
-    plan_card = {
-        "setup": "breakout_retest", "action": "limit buy at retest level",
-        "zone": [36.09, 36.33], "stop": 34.79,
-        "confirmation": "reclaim of level on volume",
-        "invalidation": "daily close below 34.79",
-    }
-    setups = {
-        "setups": ["breakout_retest"],
-        "evidence": {"breakout_retest": {"breakout_level": 36.21}},
-        "metrics": {"close": 36.02, "as_of": "2026-11-11", "rsi14": 55.0, "atr14": 0.47,
-                    "sma20": 35.27, "sma50": 34.17, "sma200": 32.23},
-        "plan": {"plans": [plan_card]},
-    }
-    monkeypatch.setattr(tg, "scan_symbol", lambda symbol, **k: {"symbol": symbol, "setups": setups, "plan": {"plans": [plan_card]}})
-    captured = {}
+    monkeypatch.setattr(cli_mod, "evaluate_paper_book", fake_evaluate, raising=False)
     monkeypatch.setattr(
-        hu, "stage_for_paper_trade",
-        lambda symbol, price, dollars=100.0, db_path=None, source=None, note=None: captured.update(
-            {"symbol": symbol, "price": price, "source": source, "note": note}
-        ) or {"symbol": symbol, "shares": 2.77, "price": price},
+        "finance.paper_rails.evaluate_paper_book", fake_evaluate, raising=True
     )
 
-    args = _Args(symbol="SCHD", account=5420.0, risk_pct=1.0, paper_stage=True, dollars=100.0)
-    assert handle_entry(args) == 0
+    assert cli_mod.handle_paper_rails(_Args()) == 0
     out = capsys.readouterr().out
-    assert "tagged feature_trial" in out
-    assert captured["source"] == "feature_trial"
-    assert captured["symbol"] == "SCHD"
-    assert "breakout_retest" in captured["note"]
-    assert captured["price"] == 36.02
-
-
-def test_handle_entry_paper_stage_without_setup_errors(monkeypatch, capsys):
-    from finance.cli import handle_entry
-    from finance import triggers as tg
-
-    setups = {"setups": [], "evidence": {},
-              "metrics": {"close": 100.0, "as_of": "2026-11-11", "rsi14": 45.0, "atr14": 1.0,
-                          "sma20": 99.0, "sma50": 98.0, "sma200": 95.0},
-              "plan": {"status": "no_setup"}}
-    monkeypatch.setattr(tg, "scan_symbol", lambda symbol, **k: {"symbol": symbol, "setups": setups, "plan": setups})
-    args = _Args(symbol="JPM", account=None, risk_pct=1.0, paper_stage=True, dollars=100.0)
-    rc = handle_entry(args)
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "No actionable setup" in out
+    assert "Paper Exit Rails" in out
+    assert "AAA" in out
+    assert "HOLD" in out
+    assert "rail_3_sector_rotation" in out

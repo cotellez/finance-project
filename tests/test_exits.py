@@ -42,7 +42,7 @@ def test_exit_plan_validates_inputs():
         exit_plan(make_df(), shares="x", cost_basis=100.0)
 
 
-def test_exit_plan_profitable_state_scales_out():
+def test_exit_plan_profitable_state_holds_with_stop():
     df = make_df(n=200, drift=0.002)  # strong uptrend
     price = float(df["adjusted_close"].iloc[-1])
     plan = exit_plan(df, shares=100, cost_basis=price * 0.8)  # bought 20% lower
@@ -50,12 +50,9 @@ def test_exit_plan_profitable_state_scales_out():
     assert plan["stop"] < price
     assert plan["open_risk_dollars"] >= 0
     assert plan["r_multiple"] > 0
-    total_sold = sum(t["sell_shares"] for t in plan["scale_outs"]) + plan["runner"]["sell_shares"]
-    assert total_sold == pytest.approx(100)
-    anchors = [t["trigger"] for t in plan["scale_outs"]]
-    assert anchors[0] < anchors[1]  # 2x ATR anchor below 4x ATR anchor
-    assert plan["stop"] < price
-
+    assert plan["stop_breached"] is False
+    assert "scale_outs" not in plan and "runner" not in plan
+    assert "ratcheting stop" in plan["action"]
 
 def test_exit_plan_losing_state_warns():
     df = make_df(n=200, drift=-0.002)

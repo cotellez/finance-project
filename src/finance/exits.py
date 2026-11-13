@@ -3,9 +3,9 @@
 Two skills in one module:
 
 - ``exit_plan`` answers HOW to leave a position: a ratcheting ATR trailing
-  stop (existing risk_guardrails engine), staged scale-out tranches, hard
-  invalidation rules, and risk math (R = price - stop, R multiple for the
-  position).
+  stop (single shared engine ``risk_guardrails.atr_trailing_stop`` via
+  ``current_stop``), the hard invalidation rule (daily close below stop),
+  and risk math (open risk dollars, R multiple).
 - ``portfolio_risk`` answers HOW MUCH risk the book is carrying right now:
   portfolio heat (sum of open risk to stops as % of account), per-position
   risk contributions, 95% historical VaR on the whole book, and the
@@ -24,8 +24,6 @@ import pandas as pd
 from finance.risk_guardrails import atr_trailing_stop, calculate_atr, calculate_var
 
 HEAT_CAP_PCT = 3.0
-SCALE_TRANCHE_ATR = (2.0, 4.0)  # scale-out anchors above entry/current price
-SCALE_TRANCHE_PCT = (0.33, 0.33)  # fraction of position sold at each anchor
 EARNINGS_CUSHION_DAYS = 5
 
 
@@ -54,7 +52,7 @@ def current_stop(df: pd.DataFrame, atr_multiple: float = 3.0) -> float | None:
 
 
 def exit_plan(df: pd.DataFrame, shares: float, cost_basis: float, *, atr_multiple: float = 3.0) -> dict:
-    """Staged exit plan for one holding: stop, scale-outs, invalidation, risk math.
+    """Exit plan for one holding: ratcheted stop, invalidation, risk math.
 
     ``cost_basis`` is per-share. Requires a normalized daily frame
     (stock_data.fetch_daily output) with >= 60 bars of history.
@@ -82,31 +80,12 @@ def exit_plan(df: pd.DataFrame, shares: float, cost_basis: float, *, atr_multipl
     pl_per_share = last - cost_basis
     r_multiple = (pl_per_share / (last - stop)) if (last - stop) > 0 else None
 
-    tranches = []
-    remaining = shares
-    for mult, frac in zip(SCALE_TRANCHE_ATR, SCALE_TRANCHE_PCT):
-        take = round(min(remaining, shares * frac), 4)
-        if take > 0:
-            tranches.append(
-                {
-                    "sell_shares": take,
-                    "trigger": last + mult * atr,
-                    "note": f"scale out {frac*100:.0f}% at +{mult:g}x ATR",
-                }
-            )
-            remaining -= take
-    runner = {
-        "sell_shares": round(remaining, 4),
-        "trigger": "trailing stop (ratchet up, never down)",
-        "note": "runner exits at the ATR trailing stop",
-    }
-
     state = "losing" if pl_per_share < 0 else ("recovering" if last < cost_basis * 1.05 else "profitable")
     stop_breached = last < stop
     if stop_breached:
         action = "HARD INVALIDATION: price is already below the ratcheted stop - exit per your rules."
     elif state == "profitable":
-        action = "Hold runner with ratcheting stop; scale out into strength per tranches."
+        action = "Hold with the ratcheting stop; it exits for you if the trend breaks."
     elif state == "recovering":
         action = "Tighten attention: hold only while the trailing stop stays below price; no adds."
     else:
@@ -123,8 +102,6 @@ def exit_plan(df: pd.DataFrame, shares: float, cost_basis: float, *, atr_multipl
         "state": state,
         "stop_breached": stop_breached,
         "action": action,
-        "scale_outs": tranches,
-        "runner": runner,
         "rules": [
             "Hard invalidation: exit everything on a daily close below the stop.",
             "Stops ratchet up with price and never down.",

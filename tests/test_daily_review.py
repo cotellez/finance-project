@@ -103,19 +103,6 @@ def offline(monkeypatch):
     monkeypatch.setattr(daily_review, "fetch_daily", lambda sym, *a, **k: make_df())
     monkeypatch.setattr(daily_review, "atr_trailing_stop", fake_stop_fn)
     monkeypatch.setattr(daily_review, "fetch_earnings_date", lambda sym: None)
-    monkeypatch.setattr(
-        daily_review,
-        "load_ledger",
-        lambda *a, **k: {"cash": 2000.0, "positions": {}, "fills": []},
-    )
-    monkeypatch.setattr(
-        daily_review,
-        "stage_for_paper_trade",
-        lambda symbol, price, dollars=100.0, db_path=None, source=None, note=None: calls["stage"].append(
-            {"symbol": symbol, "price": price, "source": source, "note": note}
-        )
-        or {"symbol": symbol, "shares": round(dollars / price, 4), "price": price},
-    )
     monkeypatch.setattr(daily_review, "list_alerts", lambda *a, **k: [])
     monkeypatch.setattr(
         daily_review,
@@ -406,7 +393,7 @@ def test_bat_launcher_content():
 
 
 # ---------------------------------------------------------------------------
-# New-skill sections (scanner / risk / earnings / alerts / trials)
+# New-skill sections (risk / earnings / alerts)
 # ---------------------------------------------------------------------------
 def long_uptrend_df(n=300, end=110.0, volume=None):
     """Long rising frame: uptrend, near 60-bar highs (breakout-ish), volume flat."""
@@ -426,31 +413,6 @@ def long_uptrend_df(n=300, end=110.0, volume=None):
     return df
 
 
-def retest_df():
-    """260-bar frame engineered to hit breakout_retest.
-
-    Ramps 80 -> 100 over 251 bars (bar 250 is a 60-bar closing high), then
-    eases to ~99.0, keeping the last close within 2% of the breakout level.
-    """
-    n = 260
-    idx = pd.bdate_range("2025-01-01", periods=n)
-    ramp = np.linspace(80.0, 100.0, 251)
-    tail = np.linspace(100.0, 99.0, 9)
-    prices = np.concatenate([ramp, tail])
-    df = pd.DataFrame(
-        {
-            "open": prices,
-            "high": prices * 1.005,
-            "low": prices * 0.995,
-            "close": prices,
-            "adjusted_close": prices,
-            "volume": np.full(n, 1_000_000.0),
-        },
-        index=idx,
-    )
-    return df
-
-
 def test_fetch_frames_isolates_symbol_errors():
     calls = []
 
@@ -463,44 +425,6 @@ def test_fetch_frames_isolates_symbol_errors():
     frames = daily_review.fetch_frames(["GOOD", "BAD"], fetch_df=fetch)
     assert "GOOD" in frames and "BAD" not in frames
     assert calls == ["GOOD", "BAD"]
-
-
-def test_scan_setups_value_conditional_empty_without_setups():
-    state = daily_review.scan_setups(
-        [{"symbol": "AAA", "shares": 1.0}],
-        frames={"AAA": make_df(), "SPY": make_df()},
-    )
-    assert state["state"] == "ok"
-    assert all(not r.get("setups") for r in state["rows"])
-
-
-def test_scan_setups_detects_and_attaches_plan():
-    frames = {"AAA": retest_df()}
-    state = daily_review.scan_setups([{"symbol": "AAA", "shares": 1.0}], frames=frames)
-    with_setup = [r for r in state["rows"] if r.get("setups")]
-    assert with_setup, "retest frame should surface breakout_retest"
-    row = with_setup[0]
-    assert "breakout_retest" in row["setups"]
-    assert row["plan"].get("plans"), "entry plan attached"
-
-
-def test_scan_setups_includes_candidates_and_benchmark():
-    state = daily_review.scan_setups(
-        [{"symbol": "AAA", "shares": 1.0}],
-        hunt_rows=[{"symbol": "XYZ"}, {"symbol": "DEF"}],
-        frames={"AAA": make_df(), "SPY": make_df(), "XYZ": make_df(), "DEF": make_df()},
-    )
-    assert set(state["symbols"]) == {"AAA", "SPY", "XYZ", "DEF"}
-
-
-def test_scan_setups_symbol_error_isolated():
-    frames = {"AAA": retest_df(), "BAD": "not-a-frame"}
-    state = daily_review.scan_setups(
-        [{"symbol": "AAA"}, {"symbol": "BAD"}], frames=frames
-    )
-    bad_rows = [r for r in state["rows"] if r.get("error")]
-    assert bad_rows, "bad frame should be isolated, not fatal"
-    assert any(r.get("setups") for r in state["rows"])
 
 
 def test_risk_dashboard_ok_and_excludes_missing_loudly():
@@ -583,92 +507,21 @@ def test_attach_exit_plans_adds_plan_to_flagged_rows():
 _ACTION_TEST_STATUSES = ("BREACHED", "NEAR_STOP")
 
 
-def test_auto_stage_trials_only_qualified_candidates(monkeypatch, tmp_path):
-    staged = []
-
-    def fake_stage(symbol, price, dollars=100.0, db_path=None, source=None, note=None):
-        staged.append((symbol, source, note))
-        return {"symbol": symbol, "shares": 0.9, "price": price}
-
-    monkeypatch.setattr(daily_review, "stage_for_paper_trade", fake_stage)
-    scan_state = {
-        "state": "ok",
-        "rows": [
-            {"symbol": "AAA", "setups": ["breakout"], "metrics": {"close": 110.0},
-             "plan": {"plans": [{"setup": "breakout", "zone": [109.0, 110.0], "stop": 105.0}]}},
-            {"symbol": "SCHD", "setups": ["breakout_retest"], "metrics": {"close": 36.0},
-             "plan": {"plans": [{"setup": "breakout_retest", "zone": [36.0, 36.2], "stop": 34.8}]}},
-        ],
-    }
-    state = daily_review.auto_stage_trials(
-        scan_state, candidate_symbols=["AAA"], db_path=tmp_path / "ledger.json"
-    )
-    assert state["state"] == "ok"
-    assert len(staged) == 1  # SCHD is a portfolio holding -> NEVER auto-trialed
-    assert staged[0][0] == "AAA"
-    assert staged[0][1] == "feature_trial"
-    assert "breakout" in staged[0][2]
-
-
-def test_auto_stage_trials_skips_already_held(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        daily_review,
-        "stage_for_paper_trade",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not stage")),
-    )
-    monkeypatch.setattr(
-        daily_review,
-        "load_ledger",
-        lambda *a, **k: {"cash": 100.0, "positions": {"XYZ": {"shares": 1, "avg_price": 10}}, "fills": []},
-    )
-    scan_state = {
-        "state": "ok",
-        "rows": [{"symbol": "XYZ", "setups": ["breakout"], "metrics": {"close": 10.0}, "plan": {}}],
-    }
-    state = daily_review.auto_stage_trials(scan_state, ["XYZ"], db_path=tmp_path / "l.json")
-    assert state["state"] == "none" and state["staged"] == []
-
-
-def test_auto_stage_trials_off_flag(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        daily_review,
-        "stage_for_paper_trade",
-        lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not stage")),
-    )
-    state = daily_review.auto_stage_trials(
-        {"state": "ok", "rows": [{"symbol": "AAA", "setups": ["breakout"], "metrics": {"close": 10}, "plan": {}}]},
-        ["AAA"],
-        no_trials=True,
-        db_path=tmp_path / "l.json",
-    )
-    assert state["state"] == "off"
-
-
-def test_main_reports_scan_risk_and_trials(offline, tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        daily_review, "fetch_daily", lambda sym, *a, **k: retest_df()
-    )
+def test_main_reports_risk(offline, tmp_path):
     rc = daily_review.main(reports_dir=tmp_path, now=FIXED_NOW)
     assert rc == 0
     latest = (tmp_path / "latest.txt").read_text(encoding="utf-8")
-    assert "CHART SETUPS" in latest
     assert "RISK DASHBOARD" in latest
     assert "heat" in latest
-    assert "FEATURE TRIALS" in latest  # candidate ABC scanned with a setup
     status = (tmp_path / "STATUS.txt").read_text(encoding="utf-8")
-    assert "scan=" in status and "risk=" in status and "trials=" in status
+    assert "risk=" in status
 
 
-def test_main_flags_disable_sections(offline, tmp_path):
-    rc = daily_review.main(
-        reports_dir=tmp_path, now=FIXED_NOW, no_scan=True, no_risk=True, no_trials=True
-    )
+def test_main_no_risk_flag_disables_dashboard(offline, tmp_path):
+    rc = daily_review.main(reports_dir=tmp_path, now=FIXED_NOW, no_risk=True)
     assert rc == 0
-    latest = (tmp_path / "latest.txt").read_text(encoding="utf-8")
-    assert "CHART SETUPS" not in latest
-    assert "FEATURE TRIALS" not in latest
     status = (tmp_path / "STATUS.txt").read_text(encoding="utf-8")
-    assert "scan=off" in status and "risk=off" in status
+    assert "risk=off" in status
 
 
 def test_main_alerts_section_renders_only_when_defined(offline, tmp_path, monkeypatch):
@@ -711,24 +564,5 @@ def test_health_uses_shared_frames(monkeypatch):
     )
     assert rows2[0]["status"] == "NO_DATA"
     assert rows2[0]["detail"] == "no price data"
-
-
-def test_summarize_includes_scan_count():
-    scan_state = {
-        "state": "ok",
-        "rows": [{"symbol": "AAA", "setups": ["breakout"]}, {"symbol": "BBB", "setups": []}],
-    }
-    summary = daily_review.summarize(
-        "R", fake_report()["sectors"], 0, {"state": "ok", "qualified": 1}, [], scan_state=scan_state
-    )
-    assert summary["scan"] == "1"
-    summary_off = daily_review.summarize(
-        "R", fake_report()["sectors"], 0, {"state": "ok", "qualified": 1}, []
-    )
-    assert summary_off["scan"] == "off"
-    line = daily_review.format_history_line(FIXED_NOW, summary)
-    assert "scan=1" in line
-    parsed = daily_review.parse_history_line(line)
-    assert parsed["scan"] == "1"
 
 
