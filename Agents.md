@@ -3,16 +3,53 @@
 ## Purpose
 Track the US Stock Market (S&P 500 & Dow Jones) and individual stocks, perform technical and macro financial analysis, and maximize investments through quantitative models, optimization, and risk guardrails.
 
+**Scope:** This project is portfolio-focused only. Technique-education, stage-gate ladders, and learning exercises belong in a separate workspace and are rejected here.
+
 ## Core Rules & Safety
 1. **API Key Security:** Never hardcode API keys or pass them via command-line arguments (process `argv`). API keys must be read strictly from environment variables (`FRED_API_KEY`) or secure storage, and passed via environment inheritance.
 2. **Rate Limit & Error Protection:** All external API responses (FRED) must be cached locally in SQLite with TTL to prevent quota exhaustion. Guard against HTTP 200 OK error payloads.
 3. **Data Integrity & Validation:** Validate all fetched market data and reject malformed/missing data frames before running indicators or generating portfolio valuations.
 4. **Offline Testing:** Unit tests (`pytest`) must mock all external API calls so test suites run fully offline without consuming API credits.
 5. **Portfolio Safety:** Fail explicitly or emit prominent warnings rather than defaulting missing price data to zero during portfolio valuations.
-5. **Concentration Caps (asymmetric):** Position-concentration guardrails treat diversified index ETFs (e.g. SCHD, SPY, SCHB, VTI, ITOT, VOO, QQQ) differently from single stocks. Defaults: single stocks cap at **25%** of projected portfolio value; diversified index ETFs cap at **90%** (`risk_guardrails.check_circuit_breakers` / `validate_position_size` via `max_position_pct` / `max_etf_position_pct` / `etf_symbols`). Never propose a buy that would exceed the applicable cap.
-6. **Prediction Sandbox Firewall (`watchlist.py`):** Sandbox winner/loser predictions are a training-only tool. They are stored separately (`sandbox_predictions.json`), are never used, referenced, or imported by portfolio valuation, risk guardrails, backtests, optimization, or paper trading, and can never influence real or paper position sizing. Predictions in this stage are premature/immature and must never inform the core purpose beyond user learning. Every watchlist CLI output MUST carry a prominent banner: `[SANDBOX / TRAINING PREDICTION ONLY — NOT FINANCIAL ADVICE OR PORTFOLIO ACTION]`. Any code that lets prediction data bleed into a core function must be rejected.
-7. **Feature Trials Firewall (paper-only, rule 2A extension):** New analytics features (chart scanner, entry timer, time-machine odds, exit planner) prove themselves on PAPER before informing real decisions. Trials open automatically ONLY for qualified dark-horse candidates that also show a scanner setup (rationale: sample size + exercise frequency — the 3 real holdings are too few to learn from). Trial entries are tagged `source="feature_trial"` in `paper_trading.json`; tags are scoreboard metadata only and never influence sizing, valuation, or real-money guardrails. Portfolio holdings (SCHD/JPM/XLP) are NEVER auto-trialed — they appear in advisory report sections only. Trials can be disabled with `--no-trials`.
-8. **Value-conditional report rendering:** The daily briefing renders a section only when it has content (e.g., chart setups only when the scanner fires, earnings heads-up only inside the 10-day window, alerts only when defined). Features are always *considered* for value but never *forced* into execution when not needed. Every new section runs in isolation — it can degrade its own output, never the OK/FAIL status of the run.
+6. **Concentration Caps (asymmetric):** Position-concentration guardrails treat diversified index ETFs (e.g. SCHD, SPY, SCHB, VTI, ITOT, VOO, QQQ) differently from single stocks. Defaults: single stocks cap at **25%** of projected portfolio value; diversified index ETFs cap at **90%** (`risk_guardrails.check_circuit_breakers` / `validate_position_size` via `max_position_pct` / `max_etf_position_pct` / `etf_symbols`). Never propose a buy that would exceed the applicable cap.
+7. **Prediction Sandbox Firewall (`watchlist.py`):** Sandbox winner/loser predictions are a training-only tool. They are stored separately (`sandbox_predictions.json`), are never used, referenced, or imported by portfolio valuation, risk guardrails, backtests, optimization, or paper trading, and can never influence real or paper position sizing. Predictions in this stage are premature/immature and must never inform the core purpose beyond user learning. Every watchlist CLI output MUST carry a prominent banner: `[SANDBOX / TRAINING PREDICTION ONLY — NOT FINANCIAL ADVICE OR PORTFOLIO ACTION]`. Any code that lets prediction data bleed into a core function must be rejected.
+8. **Paper-first feature firewall:** New analytics features prove themselves on PAPER before informing real decisions. Paper entries are tagged with an optional `source` in `paper_trading.json` (e.g. `feature_trial`); tags are metadata only and never influence sizing, valuation, or real-money guardrails. Portfolio holdings (SCHD/JPM/XLP) are NEVER auto-trialed — they appear in advisory report sections only. The standing staging path is `finance hunt --stage-paper`. Paper tickets are dropped on the adopted exit rails (episode #38) — the computable ones are audited by `finance paper-rails`, which is read-only and never touches real money.
+9. **Value-conditional report rendering:** The daily briefing renders a section only when it has content (e.g., the risk dashboard only when the book has positions, the earnings heads-up only inside the 10-day window, alerts only when defined). Features are always *considered* for value but never *forced* into execution when not needed. Every new section runs in isolation — it can degrade its own output, never the OK/FAIL status of the run.
+10. **Pre-implementation review (advisory):** Every proposed feature, tool, technique, or stock-market mechanic runs the "Pre-implementation Review" checklist below **before** any implementation — regardless of usefulness, effectiveness, industry best-practice status, or elegance. The review is advisory: the user decides. When the recommendation is **NO**, the reason must be stated explicitly (e.g., "redundant", "no value at current portfolio scale", "philosophy mismatch", "confuses existing code").
+
+## Pre-implementation Review (advisory)
+
+Before building, the agent runs this checklist in the plan and gives a verdict
+with rationale. Not every question applies to every proposal — weigh by feature
+type (a data-fetch utility needs Ops; a new indicator needs Statistics).
+
+### Fit
+1. Does it align with the current philosophy?
+2. Does it fill a real need — a gap in research or mathematical analysis?
+3. Is it redundant with an existing feature?
+4. Would an update to an existing feature meet the need instead?
+5. Does knowing its output actually change an action (sizing, entry, exit)? Informational-only output does not grow capital.
+
+### Scale
+6. Does it account for the current portfolio size? A mechanic that matters at $500k is noise at $5k.
+7. Expected value at current size: realistic dollar impact vs. build/maintain hours.
+
+### Statistics
+8. Can it be validated offline — base rate, backtest, or other math on our cached data? Narrative-only features are guesses wearing math.
+9. Sample size & regime robustness: enough observations to mean anything? Does it depend on one market regime?
+10. Complexity budget: complexity must earn its place. Prefer the simplest version that works; one new element per change.
+
+### Ops
+11. Frequency of use: daily, monthly, or once-ever?
+12. Will it confuse the user or the existing code?
+13. Data cost & reliability: does it depend on data we reliably have (cached FRED / yfinance), or premium/fragile sources?
+14. Maintenance burden: API drift, parameter recalibration, regime recalibration — estimate hours/month.
+15. Failure mode & blast radius: does it fail loud or silent? Does it touch real-money sizing/valuation, or is it firewalled?
+16. Reversibility: can it be removed cleanly if its trial fails? (Isolation is what made the last trim cheap.)
+
+### Behavior
+17. Behavioral risk: does it encourage overtrading, monitoring addiction, or false precision?
+18. Skill prerequisite: does it demand discipline we have not demonstrated yet? If yes, it belongs in the education workspace, not here.
 
 ## Modules & Architecture
 - **Market Data (`stock_data.py`):** Fetches split/dividend-adjusted OHLCV from Yahoo Finance (yfinance). Primary and sole provider of market prices.
@@ -22,10 +59,8 @@ Track the US Stock Market (S&P 500 & Dow Jones) and individual stocks, perform t
 - **Sandbox Predictions (`watchlist.py`):** Training-only winner/loser predictions benchmarked against SPY and current prices. Strictly firewalled from all core modules.
 - **Price Alerts (`alerts.py`):** User-defined above/below price alerts with expiry; evaluated on demand (`finance alert`) or in the daily report when alerts exist.
 - **Insider Tracker (`insider_tracker.py`):** Company insider + congressional trade disclosures (yfinance + CapitolTrades). On-demand research (`finance insider`), not a daily-report section (slow-moving data).
-- **Chart Scanner & Entry Timer (`triggers.py`):** Classifies objective setups (pullback_to_ma, breakout, breakout_retest, washout) and produces WHEN/HOW entry cards (zone, 3xATR stop, confirmation, invalidation, sizing). `finance scan` / `finance entry`.
-- **Time Machine (`odds.py`):** Conditional-probability analog engine — forward-return base rates (5/10/20/63d) for a symbol's current state (trend/RSI/vol buckets) over its own 5y history. No lookahead; min 30 analogs. `finance odds SYMBOL`. Attached to report sections only when a setup fires.
-- **Budget Manager (`budget.py`):** Monthly income/expense ledger with burn, savings rate, and runway. `finance budget`. Non-market; not in the daily report.
-- **Exit Planner & Risk Manager (`exits.py`):** Staged exit plans (ratcheting ATR stop via the single shared engine `risk_guardrails.atr_trailing_stop`, +2x/+4x ATR scale-outs, hard-invalidation flag) and portfolio risk (heat cap 3%, 95% VaR, concentration warnings). `finance exit` / `finance risk`.
+- **Exit Planner & Risk Manager (`exits.py`):** Exit plans (ratcheting ATR stop via the single shared engine `risk_guardrails.atr_trailing_stop`, hard-invalidation flag, open-risk/R-multiple math) and portfolio risk (heat cap 3%, 95% VaR, concentration warnings). `finance exit` / `finance risk`.
+- **Paper Exit Rails (`paper_rails.py`):** Viability audit for dark-horse paper tickets against the adopted exit rails (episode #38): Rail 1 ATR stop breach, Rail 2 pruner fast veto, Rail 5 fundamental veto, plus the Rail 6 ~90-day time-box flag. Rails 3 (sector rotation streak), 4 (quarterly gate battery) and 6's judgment calls stay manual. Read-only — never mutates the ledger or touches real money. `finance paper-rails`.
 - **Earnings Analyst (`earnings.py`):** Surprise history, EPS revision trend, blackout status. `finance earnings SYMBOL`. Daily report carries only a heads-up line inside 10 days of a print.
-- **CLI Interface (`cli.py`):** Unified command-line utility for market quotes, analysis, portfolio tracking, sandbox predictions, market intelligence (alert/insider/scan/entry/odds/budget/exit/risk/earnings/trials), and memory management.
-- **Daily Briefing (`scripts/daily_review.py`):** Task Scheduler entry point. Sections: macro/sectors/prune (core), dark-horse hunt, portfolio health (shared ATR stops + exit plans for flagged rows), chart setups (scanner+entry+odds), risk dashboard (heat/VaR), earnings heads-up, alerts, feature trials. Per-section isolation; flags `--no-hunt/--no-scan/--no-risk/--no-trials`. One shared price fetch per symbol per run.
+- **CLI Interface (`cli.py`):** Unified command-line utility for quotes/analysis, portfolio tracking (incl. tax lots, dividends, drift, rebalance), macro (FRED), optimization/backtest/screening, income & expense ledger (`finance add/list/summary`), market intelligence (sector-rotation/hunt/prune/market-forecast/ingest/alert/insider/exit/risk/earnings/paper-rails), sandbox watchlist, and memory management.
+- **Daily Briefing (`scripts/daily_review.py`):** Task Scheduler entry point. Sections: macro/sectors/prune (core), dark-horse hunt, portfolio health (shared ATR stops + exit plans for flagged rows), risk dashboard (heat/VaR), earnings heads-up, alerts. Per-section isolation; flags `--no-hunt/--no-risk`. One shared price fetch per symbol per run.
