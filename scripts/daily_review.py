@@ -56,6 +56,94 @@ _FIELD_LABELS = {
 _ACTION_STATUSES = ("BREACHED", "NEAR_STOP")
 
 EARNINGS_HEADSUP_DAYS = 10
+BENCHMARK_SYMBOL = "SPY"
+
+
+# ---------------------------------------------------------------------------
+# Portfolio performance (day P&L, unrealized vs basis, benchmark comparison)
+# ---------------------------------------------------------------------------
+def portfolio_performance(
+    holdings: List[Dict[str, Any]],
+    frames: Dict[str, Any],
+    benchmark: str = BENCHMARK_SYMBOL,
+) -> Dict[str, Any]:
+    """Day move, unrealized vs cost basis, and benchmark comparison.
+
+    The briefing runs pre-market, so the "day" shown is the move between the
+    last two completed daily bars (the previous session). Symbols without
+    frames are EXCLUDED and reported loudly - never valued at zero (rule 5).
+    """
+    rows: List[Dict[str, Any]] = []
+    missing: List[str] = []
+    for h in holdings:
+        sym = str(h.get("symbol", "")).upper()
+        if not sym or sym == "-":
+            continue
+        df = frames.get(sym)
+        if df is None or df.empty or len(df) < 2:
+            missing.append(sym)
+            continue
+        try:
+            closes = df["adjusted_close"].astype(float)
+            last = float(closes.iloc[-1])
+            prev = float(closes.iloc[-2])
+            shares = float(h.get("shares") or 0.0)
+            basis = float(h.get("cost_basis") or 0.0)
+        except Exception:  # noqa: BLE001 - per-symbol isolation
+            missing.append(sym)
+            continue
+        cost = shares * basis
+        day_pct = ((last / prev) - 1.0) if prev else None
+        rows.append(
+            {
+                "symbol": sym,
+                "shares": shares,
+                "cost_basis": basis,
+                "prev_close": prev,
+                "close": last,
+                "day_pct": day_pct,
+                "day_pl": shares * (last - prev),
+                "market_value": shares * last,
+                "cost": cost,
+                "unrealized_pl": shares * last - cost,
+                "unrealized_pct": ((last / basis) - 1.0) if basis else None,
+            }
+        )
+
+    bench: Dict[str, Any] = {"symbol": benchmark, "prev_close": None, "close": None, "day_pct": None}
+    bdf = frames.get(benchmark)
+    if bdf is not None and not bdf.empty and len(bdf) >= 2:
+        try:
+            bcloses = bdf["adjusted_close"].astype(float)
+            blast = float(bcloses.iloc[-1])
+            bprev = float(bcloses.iloc[-2])
+            bench["prev_close"] = bprev
+            bench["close"] = blast
+            bench["day_pct"] = ((blast / bprev) - 1.0) if bprev else None
+        except Exception:  # noqa: BLE001 - benchmark is advisory
+            pass
+
+    day_pl_total = sum(r["day_pl"] for r in rows)
+    market_value = sum(r["market_value"] for r in rows)
+    cost_total = sum(r["cost"] for r in rows)
+    prior_value = sum(r["shares"] * r["prev_close"] for r in rows)
+    book_day_pct = ((market_value / prior_value) - 1.0) if prior_value else None
+    spread = None
+    if book_day_pct is not None and bench["day_pct"] is not None:
+        spread = book_day_pct - bench["day_pct"]
+
+    return {
+        "rows": rows,
+        "missing": missing,
+        "benchmark": bench,
+        "day_pl": day_pl_total,
+        "book_day_pct": book_day_pct,
+        "spread": spread,
+        "market_value": market_value,
+        "cost": cost_total,
+        "unrealized_pl": market_value - cost_total,
+        "unrealized_pct": ((market_value / cost_total) - 1.0) if cost_total else None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -349,6 +437,7 @@ def format_report(
     health_rows: List[Dict[str, Any]],
     changes: List[Tuple[str, str, str]],
     first_run: bool,
+    performance: Optional[Dict[str, Any]] = None,
     risk_state: Optional[Dict[str, Any]] = None,
     earnings_rows: Optional[List[Dict[str, Any]]] = None,
     alerts_state: Optional[Dict[str, Any]] = None,
@@ -381,6 +470,70 @@ def format_report(
     else:
         lines.append("  No material changes since last run.")
     lines.append("")
+
+    # Portfolio performance - table + benchmark + commentary bullets
+    if performance and performance.get("rows"):
+        rows = performance["rows"]
+        bench = performance.get("benchmark", {})
+        lines.append("!! PORTFOLIO PERFORMANCE (last session) !!")
+        header = (
+            f"  {'Symbol':<7} {'Shares':>8} {'Close (prev -> now)':>26} {'Day %':>8} "
+            f"{'Day P/L':>10} {'vs Basis':>12} {'vs %':>8}"
+        )
+        lines.append(header)
+        lines.append("  " + "-" * (len(header) - 2))
+        for r in rows:
+            close_range = f"{r['prev_close']:.2f} -> {r['close']:.2f}"
+            day_pct = f"{r['day_pct'] * 100:+.2f}%" if r["day_pct"] is not None else "n/a"
+            lines.append(
+                f"  {r['symbol']:<7} {r['shares']:>8g} {close_range:>26} {day_pct:>8} "
+                f"{r['day_pl']:>+10.2f} {r['unrealized_pl']:>+12.2f} "
+                f"{(r['unrealized_pct'] * 100 if r['unrealized_pct'] is not None else 0):>+7.2f}%"
+            )
+        if bench.get("day_pct") is not None:
+            book_pct = performance.get("book_day_pct")
+            bench_txt = (
+                f"{bench['prev_close']:.2f} -> {bench['close']:.2f} "
+                f"({bench['day_pct'] * 100:+.2f}%)"
+            )
+            lines.append(
+                f"  Benchmark {bench['symbol']}: {bench_txt} | Book: "
+                f"{(book_pct * 100 if book_pct is not None else 0):+.2f}%"
+            )
+        lines.append(
+            f"  Day P&L: {performance['day_pl']:+.2f} | Book value "
+            f"{performance['market_value']:,.2f} | Cost {performance['cost']:,.2f} | "
+            f"Unrealized {performance['unrealized_pl']:+,.2f} "
+            f"({(performance['unrealized_pct'] * 100 if performance.get('unrealized_pct') is not None else 0):+.2f}%)"
+        )
+        # Commentary bullets derived from the data
+        ranked = [r for r in rows if r["day_pct"] is not None]
+        if ranked:
+            best = max(ranked, key=lambda r: r["day_pct"])
+            worst = min(ranked, key=lambda r: r["day_pct"])
+            spread = performance.get("spread")
+            verdict = ""
+            if spread is not None:
+                verdict = (
+                    f" - outperformed {bench.get('symbol', 'benchmark')} by {abs(spread) * 100:.2f} pts"
+                    if spread >= 0
+                    else f" - lagged {bench.get('symbol', 'benchmark')} by {abs(spread) * 100:.2f} pts"
+                )
+            lines.append(
+                f"  * {best['symbol']} led the session ({best['day_pct'] * 100:+.2f}%), "
+                f"{worst['symbol']} lagged ({worst['day_pct'] * 100:+.2f}%){verdict}"
+            )
+        below = [r for r in rows if r["unrealized_pct"] is not None and r["unrealized_pct"] < 0]
+        if below:
+            names = ", ".join(f"{r['symbol']} ({r['unrealized_pct'] * 100:+.2f}%)" for r in below)
+            lines.append(f"  * Below cost basis: {names}")
+        else:
+            lines.append("  * Every holding is above its cost basis")
+        if performance.get("missing"):
+            lines.append(
+                "  WARN: excluded (no price data): " + ", ".join(performance["missing"])
+            )
+        lines.append("")
 
     # Portfolio health
     lines.append("!! PORTFOLIO HEALTH (ATR trailing stops) !!")
@@ -715,7 +868,16 @@ def main(
             sym = str(h.get("symbol", "")).upper()
             if sym and sym not in frame_symbols:
                 frame_symbols.append(sym)
+        if BENCHMARK_SYMBOL not in frame_symbols:
+            frame_symbols.append(BENCHMARK_SYMBOL)
     frames = fetch_frames(frame_symbols)
+
+    # Section C2: portfolio performance (day P&L + benchmark) - isolated
+    try:
+        performance = portfolio_performance(holdings, frames)
+    except Exception as e:  # noqa: BLE001 - isolated
+        logger.exception("Performance section failed")
+        performance = None
 
     try:
         health_rows = compute_health(holdings, frames=frames)
@@ -787,6 +949,7 @@ def main(
         health_rows=health_rows,
         changes=changes,
         first_run=first_run,
+        performance=performance,
         risk_state=risk_state,
         earnings_rows=earnings_rows,
         alerts_state=alerts_state,

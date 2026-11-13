@@ -22,6 +22,23 @@ spec.loader.exec_module(daily_review)
 FIXED_NOW = datetime(2026, 11, 3, 7, 0, 0)
 
 
+def frame_with_closes(closes):
+    """Frame with explicit close series so the last two bars are known."""
+    idx = pd.bdate_range("2026-06-01", periods=len(closes), freq="B")
+    close = pd.Series(list(closes), index=idx)
+    return pd.DataFrame(
+        {
+            "open": close,
+            "high": close * 1.005,
+            "low": close * 0.995,
+            "close": close,
+            "adjusted_close": close,
+            "volume": np.full(len(closes), 1_000_000.0),
+        },
+        index=idx,
+    )
+
+
 def make_df(n=60, start=100.0, end=110.0):
     prices = np.linspace(start, end, n)
     idx = pd.date_range("2026-06-01", periods=n, freq="B")
@@ -566,3 +583,68 @@ def test_health_uses_shared_frames(monkeypatch):
     assert rows2[0]["detail"] == "no price data"
 
 
+
+
+# ---------------------------------------------------------------------------
+# Portfolio performance section (day P&L, benchmark, commentary bullets)
+# ---------------------------------------------------------------------------
+def test_portfolio_performance_day_and_unrealized():
+    frames = {
+        "AAA": frame_with_closes([98.0, 100.0, 110.0]),
+        "SPY": frame_with_closes([99.0, 100.0, 102.0]),
+    }
+    holdings = [{"symbol": "AAA", "shares": 10.0, "cost_basis": 90.0}]
+    perf = daily_review.portfolio_performance(holdings, frames)
+    assert len(perf["rows"]) == 1
+    row = perf["rows"][0]
+    assert row["close"] == pytest.approx(110.0)
+    assert row["prev_close"] == pytest.approx(100.0)
+    assert row["day_pct"] == pytest.approx(0.10)
+    assert row["day_pl"] == pytest.approx(100.0)
+    assert row["unrealized_pl"] == pytest.approx(200.0)
+    assert row["unrealized_pct"] == pytest.approx(110.0 / 90.0 - 1.0)
+    # Benchmark + spread
+    assert perf["benchmark"]["day_pct"] == pytest.approx(0.02)
+    assert perf["spread"] == pytest.approx(0.08)
+    assert perf["day_pl"] == pytest.approx(100.0)
+    assert perf["market_value"] == pytest.approx(1100.0)
+
+
+def test_portfolio_performance_excludes_missing_loudly():
+    frames = {"AAA": make_df(end=110.0)}
+    holdings = [
+        {"symbol": "AAA", "shares": 1.0, "cost_basis": 100.0},
+        {"symbol": "GHOST", "shares": 1.0, "cost_basis": 100.0},
+    ]
+    perf = daily_review.portfolio_performance(holdings, frames)
+    assert len(perf["rows"]) == 1
+    assert perf["missing"] == ["GHOST"]
+
+
+def test_report_renders_performance_table_and_bullets():
+    frames = {
+        "AAA": frame_with_closes([98.0, 100.0, 110.0]),
+        "SPY": frame_with_closes([99.0, 100.0, 102.0]),
+    }
+    holdings = [{"symbol": "AAA", "shares": 10.0, "cost_basis": 90.0}]
+    perf = daily_review.portfolio_performance(holdings, frames)
+    text = daily_review.format_report(
+        now=FIXED_NOW,
+        duration_s=1.0,
+        core_error=None,
+        report=fake_report(),
+        pruned={"pruned": {}},
+        hunt_state={"state": "ok", "qualified": 0, "rows": [], "error": None},
+        health_rows=[],
+        changes=[],
+        first_run=True,
+        performance=perf,
+    )
+    assert "PORTFOLIO PERFORMANCE" in text
+    assert "Close (prev -> now)" in text
+    assert "100.00 -> 110.00" in text
+    assert "Benchmark SPY" in text
+    assert "outperformed" in text
+    assert "Day P&L:" in text
+    assert "Unrealized" in text
+    assert "Every holding is above its cost basis" in text
