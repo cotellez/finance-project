@@ -63,3 +63,10 @@ Run tests with pytest (fully offline):
 ```bash
 python -m pytest
 ```
+
+Commits are gated by `.githooks/pre-commit`, which runs the full offline
+suite and blocks the commit if anything fails. Install it once per clone:
+
+```bash
+cp .githooks/pre-commit .git/hooks/pre-commit
+```
