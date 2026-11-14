@@ -41,6 +41,8 @@ from finance.reports import generate_market_briefing
 from finance.watchlist import load_watchlist, add_prediction, evaluate_watchlist
 from finance.tax_lots import load_tax_lots, add_tax_lot, realize_tax_lots
 from finance.dividends import analyze_portfolio_dividends
+from finance.hurdle import hurdle_report, render_hurdle_report
+from finance.wrappers import compare_wrappers, render_wrapper_report
 from finance.rebalance import calculate_portfolio_drift, generate_rebalance_orders
 from finance.sector_rotation import BENCHMARK, build_sector_report
 from finance.pruner import (
@@ -510,6 +512,113 @@ def handle_portfolio_list(args) -> int:
     return 0
 
 
+def _fetch_current_prices(positions: list) -> dict:
+    """Fetch current prices for held symbols (live quote, daily-close fallback).
+
+    Missing prices are reported and omitted - callers must fail loudly rather
+    than value a holding at zero.
+    """
+    current_prices = {}
+    import yfinance as yf
+
+    tickers = yf.Tickers(" ".join(p["symbol"] for p in positions))
+    for p in positions:
+        sym = p["symbol"]
+        info = tickers.tickers[sym].info
+        price = info.get("regularMarketPrice") or info.get("currentPrice") or info.get("previousClose")
+        if price:
+            current_prices[sym] = float(price)
+        else:
+            # Fallback to latest adjusted daily close if price is missing
+            df = fetch_daily(sym)
+            if not df.empty:
+                current_prices[sym] = float(df.iloc[-1]["adjusted_close"])
+            else:
+                print(f"Warning: No price data for {sym}, skipping.", file=sys.stderr)
+    return current_prices
+
+
+def _read_hurdle_rate() -> tuple[float | None, str | None]:
+    """Read the cash-floor rate from long-term memory.
+
+    Returns (rate, error). The rate is stored as an annual percentage, e.g.
+    "4.0" means 4.0%/yr. Set it with:
+        finance memory remember hurdle_rate 4.0
+    """
+    raw = recall("hurdle_rate")
+    if raw is None or str(raw).strip() == "":
+        return None, (
+            "No hurdle rate set. Store the cash floor you want to beat with:\n"
+            "    finance memory remember hurdle_rate 4.0"
+        )
+    try:
+        rate = float(str(raw).strip().rstrip("%"))
+    except (TypeError, ValueError):
+        return None, (
+            f"Stored hurdle_rate {raw!r} is not a number. Fix it with:\n"
+            "    finance memory remember hurdle_rate 4.0"
+        )
+    if rate <= 0 or rate > 100:
+        return None, (
+            f"Stored hurdle_rate {rate:g}% is out of range (0-100). Fix it with:\n"
+            "    finance memory remember hurdle_rate 4.0"
+        )
+    return rate, None
+
+
+def handle_portfolio_hurdle(args) -> int:
+    """Compare portfolio performance against the stored cash floor, in dollars."""
+    try:
+        positions = load_portfolio()
+        if not positions:
+            print("No portfolio positions recorded yet.")
+            return 0
+
+        rate = getattr(args, "rate", None)
+        if rate is None:
+            rate, error = _read_hurdle_rate()
+            if error:
+                print(error, file=sys.stderr)
+                return 1
+        else:
+            rate = float(rate)
+
+        current_prices = _fetch_current_prices(positions)
+        transactions = load_transactions()
+        report = hurdle_report(positions, current_prices, transactions, rate)
+        print(render_hurdle_report(report))
+        return 0
+    except Exception as e:
+        print(f"Error calculating hurdle comparison: {e}", file=sys.stderr)
+        return 1
+
+
+def handle_wrappers(args) -> int:
+    """Compare ETF wrappers for one sector across providers."""
+    try:
+        deployable = float(getattr(args, "deployable", 0) or 0)
+        if deployable <= 0:
+            # Default to the cash actually available: settled cash plus the
+            # market value of the (single-stock) position most likely to be
+            # exited. Callers can pass --deployable explicitly.
+            from finance.portfolio import load_portfolio
+
+            positions = load_portfolio()
+            cash = get_summary().get("balance", 0.0)
+            deployable = cash
+            if positions:
+                deployable += sum(
+                    float(p["shares"]) * float(p["cost_basis"]) for p in positions
+                )
+        report = compare_wrappers(args.sector, deployable)
+        print(render_wrapper_report(report))
+        push_context(f"Compared {report['sector']} ETF wrappers")
+        return 0
+    except Exception as e:
+        print(f"Error comparing wrappers: {e}", file=sys.stderr)
+        return 1
+
+
 def handle_portfolio_summary(args) -> int:
     try:
         positions = load_portfolio()
@@ -518,22 +627,7 @@ def handle_portfolio_summary(args) -> int:
             return 0
 
         # Fetch current prices for all held symbols
-        current_prices = {}
-        import yfinance as yf
-        tickers = yf.Tickers(" ".join(p["symbol"] for p in positions))
-        for p in positions:
-            sym = p["symbol"]
-            info = tickers.tickers[sym].info
-            price = info.get("regularMarketPrice") or info.get("currentPrice") or info.get("previousClose")
-            if price:
-                current_prices[sym] = float(price)
-            else:
-                # Fallback to latest adjusted daily close if price is missing
-                df = fetch_daily(sym)
-                if not df.empty:
-                    current_prices[sym] = float(df.iloc[-1]["adjusted_close"])
-                else:
-                    print(f"Warning: No price data for {sym}, skipping.", file=sys.stderr)
+        current_prices = _fetch_current_prices(positions)
 
         metrics = calculate_portfolio_metrics(positions, current_prices)
 
@@ -546,6 +640,19 @@ def handle_portfolio_summary(args) -> int:
         print("-" * 68)
         for item in metrics["positions"]:
             print(f"{item['symbol']:<8} | {item['shares']:<8.2f} | ${item['cost_basis']:<9.2f} | ${item['current_price']:<9.2f} | ${item['current_value']:<9.2f} | ${item['pnl']:<9.2f} ({item['pnl_pct']:+.2f}%)")
+
+        # Hurdle-rate block: isolated so a failure here never degrades the
+        # valuation summary above.
+        try:
+            rate, error = _read_hurdle_rate()
+            if error:
+                print(f"\n[Hurdle comparison skipped: {error.splitlines()[0]}]")
+            else:
+                transactions = load_transactions()
+                report = hurdle_report(positions, current_prices, transactions, rate)
+                print(render_hurdle_report(report))
+        except Exception as e:
+            print(f"\n[Hurdle comparison unavailable: {e}]", file=sys.stderr)
 
         push_context("Viewed portfolio valuation summary")
         return 0
@@ -1747,6 +1854,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum_parser = portfolio_subparsers.add_parser("summary", help="Show portfolio valuation and P&L summary")
     p_sum_parser.set_defaults(func=handle_portfolio_summary)
 
+    p_hurdle_parser = portfolio_subparsers.add_parser(
+        "hurdle",
+        help="Compare portfolio performance against the cash floor (stored hurdle_rate), in dollars",
+    )
+    p_hurdle_parser.add_argument(
+        "--rate",
+        type=float,
+        help="Override the stored hurdle rate for this run (annual percent, e.g. 4.0)",
+    )
+    p_hurdle_parser.set_defaults(func=handle_portfolio_hurdle)
+
     p_analyze_parser = portfolio_subparsers.add_parser("analyze", help="Detailed portfolio analysis with beta, yield, and risk metrics")
     p_analyze_parser.set_defaults(func=handle_portfolio_analyze)
 
@@ -1878,6 +1996,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rank sector ETFs by relative strength vs SPY with macro regime overlay",
     )
     sr_parser.set_defaults(func=handle_sector_rotation)
+
+    # wrappers subcommand (cross-provider ETF wrapper comparison)
+    wrappers_parser = subparsers.add_parser(
+        "wrappers",
+        help="Compare ETF wrappers for one sector across providers (price granularity, heat, fees, index breadth)",
+    )
+    wrappers_parser.add_argument(
+        "sector",
+        help="Sector name, e.g. Healthcare, Consumer Staples, Technology, Energy",
+    )
+    wrappers_parser.add_argument(
+        "--deployable",
+        type=float,
+        help="Cash available for the position (default: settled cash + cost basis of held positions)",
+    )
+    wrappers_parser.set_defaults(func=handle_wrappers)
 
     # paper-rails subcommand (paper exit rails audit)
     rails_parser = subparsers.add_parser(

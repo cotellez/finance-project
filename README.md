@@ -40,6 +40,7 @@ finance exit JPM                  # staged exit plan (trailing stop, scale-outs)
 finance risk                      # portfolio heat, VaR, concentration
 finance budget --cash 1000        # monthly burn / savings rate / runway
 finance trials                    # paper feature-trial scoreboard
+finance wrappers Healthcare       # sector ETF wrapper comparison (read-only)
 ```
 
 Paper trading: dark horses stage to the paper ledger (`finance hunt --stage-paper`);

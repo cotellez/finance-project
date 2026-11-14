@@ -120,11 +120,23 @@ Track your stock holdings, cost basis, unrealized P&L, and market valuations (`p
   ```bash
   finance portfolio summary
   ```
+* **Compare Against Your Cash Floor (Hurdle Rate):**
+  ```bash
+  finance memory remember hurdle_rate 4.0   # set the cash floor once
+  finance portfolio hurdle                    # actual $ vs floor $ in dollars
+  ```
+  *(Shows what the book actually earned in dollars — P&L plus cash dividends — against what the same capital would have earned in cash at the floor rate over the same holding period, with the spread and annualized rate. Figures below 12 months are flagged PROVISIONAL.)*
 * **Run MPT Portfolio Optimization:**
   ```bash
   finance optimize --rf 0.04
   ```
   *(Calculates expected annual return, annualized volatility, and optimal percentage weights for your holdings).*
+* **Compare Sector ETF Wrappers Across Providers:**
+  ```bash
+  finance wrappers Healthcare
+  finance wrappers Technology --deployable 1000
+  ```
+  *(Read-only research: compares SPDR/Vanguard/Fidelity/iShares wrappers for one sector on share price and the cash it would strand as idle money (the one lever that reliably pays at small sizes), plus heat per $1,000, expense ratio, yield, spread, and index breadth. Never sizes a position or touches the ledger.)*
 
 ---
 
