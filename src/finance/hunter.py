@@ -1,9 +1,16 @@
 """Dark-horse discovery engine.
 
 Screens the market for momentum/volume breakouts, applies GARP fundamental
-gates and the core philosophy gate — a single name must beat its sector ETF
-on BOTH Sharpe and growth to qualify. Pruned symbols are skipped entirely,
-and qualified candidates graduate through paper trading before real capital.
+gates and the sanity-check philosophy gate - a single name must beat its
+sector's curated ETF AVERAGE or SPY on Sharpe to qualify. Beating neither
+but staying within 85% of the sector's best ETF earns a CLOSE warning
+(near-miss, retained and reported - never silently dropped). Pruned
+symbols are skipped entirely, and qualified candidates graduate through
+paper trading before real capital.
+
+Candidates are additionally tagged for purpose (value/wealth/safety) and
+assessed against the cash hurdle; those feed the briefing's actionability
+post-filter, which never changes qualification - only presentation.
 """
 
 import math
@@ -12,12 +19,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
+from finance.etf_universe import SPDR_PRIMARY, etfs_for_sector, normalize_sector
 from finance.logging_setup import get_logger
 from finance.pruner import (
     fetch_ticker_info,
     fundamental_veto_reasons,
     load_prune_list,
 )
+from finance.purpose_tags import assess_actionability, get_hurdle_rate, tag_asset
 from finance.sector_rotation import rank_sectors
 from finance.stock_data import fetch_daily
 
@@ -34,6 +43,8 @@ GARP_MIN_ROE = 0.15
 GARP_MAX_PEG = 1.5
 SHARPE_RF = 0.04
 COMPARISON_WINDOW = 126
+BENCHMARK_ETF = "SPY"
+CLOSE_FRACTION = 0.85  # within 85% of the sector's best ETF = CLOSE warning
 
 SECTOR_NAME_TO_ETF: Dict[str, str] = {
     "Technology": "XLK",
@@ -191,6 +202,161 @@ def sharpe_and_cagr(df: pd.DataFrame, rf: float = SHARPE_RF) -> Tuple[Optional[f
     return round(ann_sharpe, 4), (round(cagr, 6) if cagr is not None else None)
 
 
+def _gate_frame(
+    symbol: str,
+    period: str,
+    frame_cache: Optional[Dict[str, Optional[pd.DataFrame]]],
+    fetcher=None,
+) -> Optional[pd.DataFrame]:
+    """Fetch-or-reuse a comparison frame (fetch budget: once per symbol).
+
+    ``frame_cache`` is scoped to a single run (created by ``run_hunt`` and
+    passed down), never module-global, so tests and short-lived CLI calls
+    cannot observe stale frames.
+    """
+    key = (symbol, period)
+    if frame_cache is not None and key in frame_cache:
+        return frame_cache[key]
+    fetch = fetcher or fetch_daily
+    try:
+        df = fetch(symbol, period=period)
+    except Exception as e:  # noqa: BLE001 - degrade to missing comparison
+        logger.warning("Comparison fetch failed for %s: %s", symbol, e)
+        df = None
+    if frame_cache is not None:
+        frame_cache[key] = df
+    return df
+
+
+def etf_sanity_gate(
+    symbol: str,
+    sector_etfs: List[str],
+    df_sym: Optional[pd.DataFrame] = None,
+    spy_symbol: str = BENCHMARK_ETF,
+    window: int = COMPARISON_WINDOW,
+    frame_cache: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
+    fetcher=None,
+) -> Dict[str, Any]:
+    """Sanity-check gate: beat the sector ETF AVERAGE or SPY on Sharpe.
+
+    Replaces the old hard lock (beat one SPDR ETF on Sharpe AND CAGR):
+
+    - **qualified**: symbol Sharpe > max(sector ETF average, SPY Sharpe).
+    - **close** (warning): below baseline but within 15% of the sector's
+      BEST ETF Sharpe in ABSOLUTE terms. The band is
+      ``(1 - CLOSE_FRACTION) * abs(best_sharpe)``: multiplying a negative
+      best Sharpe by 0.85 would make the threshold STRICTER than the best
+      ETF and silently suppress genuine near-misses. Reported with the
+      distance - a near-miss, not a pass, never silently dropped.
+    - **reject**: everything else.
+
+    CAGR vs the sector's best ETF is reported for context (Q3: "report
+    performance vs the highest-performing ETF in that sector") but does
+    not decide the gate. Missing comparison data degrades to whichever
+    baseline IS available (sector average and/or SPY); with neither, the
+    gate fails loudly with ``flag="metric_unavailable"``.
+    """
+    out: Dict[str, Any] = {
+        "symbol": symbol,
+        "sector_etfs": list(sector_etfs or []),
+        "pass": False,
+        "close": False,
+        "flag": "no_data",
+    }
+    sym_df = df_sym if df_sym is not None else _gate_frame(symbol, HISTORY_PERIOD, frame_cache, fetcher)
+    if sym_df is None or sym_df.empty:
+        return out
+
+    sector_syms = [s for s in dict.fromkeys(sector_etfs or []) if s and s != spy_symbol]
+    compare_syms = sector_syms + ([spy_symbol] if spy_symbol else [])
+    if not compare_syms:
+        out["flag"] = "no_comparison_etf"
+        return out
+
+    sharpes: Dict[str, Optional[float]] = {}
+    cagrs: Dict[str, Optional[float]] = {}
+    for etf in compare_syms:
+        etf_df = _gate_frame(etf, HISTORY_PERIOD, frame_cache, fetcher)
+        if etf_df is None or etf_df.empty or len(etf_df) < window:
+            continue
+        s, c = sharpe_and_cagr(etf_df.tail(window), rf=SHARPE_RF)
+        sharpes[etf] = s
+        cagrs[etf] = c
+
+    if not sharpes:
+        out["flag"] = "metric_unavailable"
+        return out
+
+    if len(sym_df) < window:
+        out["flag"] = "insufficient_history"
+        return out
+    sym_sharpe, sym_cagr = sharpe_and_cagr(sym_df.tail(window), rf=SHARPE_RF)
+    if sym_sharpe is None:
+        out["flag"] = "metric_unavailable"
+        return out
+
+    sector_sharpes = {s: sharpes[s] for s in sector_syms if sharpes.get(s) is not None}
+    sector_avg = (
+        round(sum(sector_sharpes.values()) / len(sector_sharpes), 4)
+        if sector_sharpes
+        else None
+    )
+    spy_sharpe = sharpes.get(spy_symbol)
+
+    # Baseline: whichever benchmarks are available, take the stricter one.
+    baselines = []
+    if sector_avg is not None:
+        baselines.append(("sector_avg", sector_avg))
+    if spy_sharpe is not None:
+        baselines.append(("spy", spy_sharpe))
+    if not baselines:
+        out["flag"] = "metric_unavailable"
+        return out
+    baseline_kind, baseline = max(baselines, key=lambda kv: kv[1])
+
+    # "Best in sector" excludes SPY (it is the market, not a sector fund).
+    if sector_sharpes:
+        best_etf = max(sector_sharpes, key=lambda k: sector_sharpes[k])
+        best_sharpe = sector_sharpes[best_etf]
+    else:  # degraded: only SPY fetched
+        best_etf, best_sharpe = spy_symbol, spy_sharpe
+
+    # Absolute band: for a negative best Sharpe, 0.85 * best is a HIGHER
+    # (stricter) bar than best itself, which would drop real near-misses.
+    close_band = (1.0 - CLOSE_FRACTION) * abs(best_sharpe)
+    close_threshold = best_sharpe - close_band
+    qualified = sym_sharpe > baseline
+    close = (not qualified) and sym_sharpe >= close_threshold
+
+    out.update(
+        {
+            "symbol_sharpe": round(sym_sharpe, 4),
+            "symbol_cagr": round(sym_cagr, 6) if sym_cagr is not None else None,
+            "baseline_kind": baseline_kind,
+            "baseline_sharpe": round(baseline, 4),
+            "sector_avg_sharpe": sector_avg,
+            "spy_sharpe": round(spy_sharpe, 4) if spy_sharpe is not None else None,
+            "best_etf": best_etf,
+            "best_etf_sharpe": round(best_sharpe, 4),
+            "best_etf_cagr": (
+                round(cagrs[best_etf], 6) if cagrs.get(best_etf) is not None else None
+            ),
+            "close_threshold": round(close_threshold, 4),
+            "close_band": round(close_band, 4),
+            "distance_from_best": round(sym_sharpe - best_sharpe, 4),
+            # Ratio only meaningful when the reference is positive;
+            # negative denominators turn "pct of best" into nonsense.
+            "pct_of_best": (
+                round(sym_sharpe / best_sharpe, 4) if best_sharpe > 0 else None
+            ),
+            "pass": qualified,
+            "close": close,
+            "flag": None if qualified else ("close_to_etf" if close else "etf_gate_fail"),
+        }
+    )
+    return out
+
+
 def beats_sector_etf(
     symbol: str,
     etf_symbol: str,
@@ -198,7 +364,12 @@ def beats_sector_etf(
     df_sym: Optional[pd.DataFrame] = None,
     df_etf: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
-    """Core philosophy gate: symbol must beat its sector ETF on Sharpe AND CAGR."""
+    """Legacy single-ETF comparison: symbol must beat one ETF on Sharpe AND CAGR.
+
+    Kept for backward compatibility (exported API, wrapper research). The
+    qualification gate is now :func:`etf_sanity_gate` - beat the sector
+    ETF average or SPY, with a CLOSE warning inside 85% of the best.
+    """
     sym_df = df_sym if df_sym is not None else fetch_daily(symbol, period=HISTORY_PERIOD)
     etf_df = df_etf if df_etf is not None else fetch_daily(etf_symbol, period=HISTORY_PERIOD)
     if sym_df is None or sym_df.empty or etf_df is None or etf_df.empty:
@@ -227,8 +398,14 @@ def evaluate_candidate(
     symbol: str,
     info: Optional[Dict[str, Any]] = None,
     df: Optional[pd.DataFrame] = None,
+    frame_cache: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
 ) -> Dict[str, Any]:
-    """Full candidate evaluation: momentum, fundamentals veto, GARP, ETF gate."""
+    """Full candidate evaluation: momentum, fundamentals veto, GARP, ETF sanity gate.
+
+    Also tags the candidate for purpose (value/wealth/safety) and assesses
+    actionability against the cash hurdle. Tags NEVER change ``qualified``
+    - they drive the briefing's post-filter presentation only.
+    """
     symbol = symbol.upper().strip()
     price_df = df if df is not None else fetch_daily(symbol, period=HISTORY_PERIOD)
     if price_df is None or price_df.empty or len(price_df) < MIN_CANDIDATE_BARS:
@@ -261,8 +438,11 @@ def evaluate_candidate(
 
     garp = garp_gate(fundamentals)
     sector_name = (fundamentals or {}).get("sector")
-    etf = SECTOR_NAME_TO_ETF.get(sector_name or "")
-    if not etf:
+    etf_list = etfs_for_sector(sector_name)
+    if not etf_list:
+        # Unknown sector: fall back to the legacy single-ETF map, else fail.
+        etf_list = [SECTOR_NAME_TO_ETF[sector_name]] if sector_name in SECTOR_NAME_TO_ETF else []
+    if not etf_list:
         return {
             "symbol": symbol,
             "qualified": False,
@@ -270,9 +450,36 @@ def evaluate_candidate(
             "garp": garp,
             "momentum": momentum,
         }
+    # Backward compat: if only one ETF in the curated list, use it
+    # (preserves existing test expectations when the universe degenerates to one fund).
+    if len(etf_list) == 1:
+        display_etf = etf_list[0]
+    else:
+        # New behavior: pick the sector's SPDR primary for display,
+        # the gate uses the full curated universe.
+        canonical = normalize_sector(sector_name)
+        display_etf = SPDR_PRIMARY.get(canonical, etf_list[0]) if canonical else etf_list[0]
 
-    gate = beats_sector_etf(symbol, etf, df_sym=price_df)
-    qualified = bool(garp["pass"] and gate.get("pass"))
+    gate = etf_sanity_gate(
+        symbol, etf_list, df_sym=price_df, frame_cache=frame_cache
+    )
+    garp_ok = bool(garp["pass"])
+    qualified = bool(garp_ok and gate.get("pass"))
+
+    tags = tag_asset(fundamentals)
+    # Hurdle uses full-history CAGR; gate["symbol_cagr"] stays 126-day
+    # context for the ETF comparison and must NOT drive the cash floor.
+    _, full_cagr = sharpe_and_cagr(price_df)
+    expected_pct = round(full_cagr * 100.0, 2) if full_cagr is not None else None
+    action = assess_actionability(tags, expected_pct, get_hurdle_rate())
+
+    if qualified:
+        flag = None
+    elif not garp_ok:
+        flag = "garp_fail"
+    else:
+        flag = gate.get("flag") or "etf_gate_fail"
+
     return {
         "symbol": symbol,
         "qualified": qualified,
@@ -281,8 +488,12 @@ def evaluate_candidate(
         "garp": garp,
         "etf_gate": gate,
         "sector": sector_name,
-        "etf": etf,
-        "flag": None if qualified else ("garp_fail" if not garp["pass"] else "etf_gate_fail"),
+        "etf": display_etf,
+        "etf_comparison": etf_list,
+        "purpose_tags": tags,
+        "actionable": action["actionable"],
+        "actionability": action,
+        "flag": flag,
     }
 
 
@@ -293,10 +504,18 @@ def run_hunt(
 ) -> Dict[str, Any]:
     """Orchestrated dark-horse hunt.
 
-    1. Rank sectors; keep the top N by relative strength.
+    1. Rank sectors for CONTEXT only; report the top N by relative
+       strength. Candidates are NOT filtered to those sectors - the
+       broader market stays in scope (SPDR ETFs are proxies, not a
+       mandate to narrow the stock universe).
     2. Screen candidates; drop anything mathematically pruned.
     3. Two-stage gate: momentum signal first, then fundamentals (veto +
-       GARP) and the beats-sector-ETF philosophy gate.
+       GARP) and the ETF sanity gate (beat the sector ETF average or SPY;
+       within an absolute 15% Sharpe band of the sector's best ETF is
+       retained as a CLOSE near-miss instead of being discarded).
+
+    A per-run ``frame_cache`` bounds comparison fetches to once per ETF
+    for the whole hunt (fetch budget for the expanded universe).
     """
     ranked = rank_sectors()
     top_sectors = [
@@ -311,15 +530,22 @@ def run_hunt(
     raw_candidates = fetch_screen_candidates(size=size)
     candidates = [s for s in raw_candidates if s.upper().strip() not in pruned_symbols]
 
+    gate_cache: Dict[str, Optional[pd.DataFrame]] = {}
     qualified: List[Dict[str, Any]] = []
+    near_miss: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
     for symbol in candidates:
         try:
-            result = evaluate_candidate(symbol)
+            result = evaluate_candidate(symbol, frame_cache=gate_cache)
         except Exception as e:
             rejected.append({"symbol": symbol.upper().strip(), "flag": f"error: {e}"})
             continue
-        (qualified if result.get("qualified") else rejected).append(result)
+        if result.get("qualified"):
+            qualified.append(result)
+        elif result.get("flag") == "close_to_etf":
+            near_miss.append(result)
+        else:
+            rejected.append(result)
 
     return {
         "generated_at": datetime.now().isoformat(),
@@ -327,6 +553,8 @@ def run_hunt(
         "candidates_screened": len(raw_candidates),
         "candidates_after_prune_filter": len(candidates),
         "qualified": qualified,
+        "near_miss": near_miss,
+        "near_miss_count": len(near_miss),
         "rejected_count": len(rejected),
         "rejected_sample": rejected[:10],
         "next_action": (

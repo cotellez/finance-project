@@ -177,3 +177,61 @@ def test_paper_rails_handler_reports_status(monkeypatch, capsys, tmp_path):
     assert "AAA" in out
     assert "HOLD" in out
     assert "rail_3_sector_rotation" in out
+
+
+# --- Broader-market screen CLI ---
+
+def test_handle_stock_screen_renders_actionable_and_held(capsys, monkeypatch):
+    from finance import cli
+    from finance import stock_screener
+
+    canned = {
+        "counts": {
+            "symbols_requested": 3,
+            "priced": 3,
+            "scored": 3,
+            "presented": 1,
+            "held": 1,
+            "no_fundamentals": 1,
+        },
+        "params": {
+            "sector": None,
+            "purpose": None,
+            "limit": 1,
+            "hurdle_rate": 4.0,
+        },
+        "rows": [
+            {
+                "symbol": "AAA",
+                "sector": "Technology",
+                "latest_price": 10.0,
+                "momentum_3m": 5.0,
+                "expected_return_pct": 12.3,
+                "composite_score": 9.0,
+                "purpose_tags": ["wealth"],
+            }
+        ],
+        "held": [
+            {
+                "symbol": "BBB",
+                "sector": "Technology",
+                "latest_price": 20.0,
+                "momentum_3m": 1.0,
+                "expected_return_pct": None,
+                "composite_score": 2.0,
+                "purpose_tags": [],
+                "actionability": {"reasons": ["no_fundamentals"]},
+            }
+        ],
+        "compliance": "RESEARCH_ONLY",
+    }
+    monkeypatch.setattr(stock_screener, "screen", lambda **kwargs: canned)
+    monkeypatch.setattr(cli, "push_context", lambda *a, **k: None)
+
+    args = _Args(sector=None, purpose=None, limit=1, verbose=True, stage=None)
+    assert cli.handle_stock_screen(args) == 0
+    out = capsys.readouterr().out
+    assert "2Y CAGR" in out
+    assert "AAA" in out and "BBB" in out
+    assert "no_fundamentals" in out
+    assert "RESEARCH_ONLY" in out

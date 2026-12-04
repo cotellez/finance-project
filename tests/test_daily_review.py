@@ -648,3 +648,63 @@ def test_report_renders_performance_table_and_bullets():
     assert "Day P&L:" in text
     assert "Unrealized" in text
     assert "Every holding is above its cost basis" in text
+
+
+def test_normalize_best_etf_state_is_one_canonical_path():
+    assert daily_review._normalize_best_etf_state(None)["state"] == "skip"
+    assert daily_review._normalize_best_etf_state("bad")["state"] == "skip"
+    assert daily_review._normalize_best_etf_state(
+        {"rows": [{"symbol": "XLK"}]}
+    )["state"] == "ok"
+    assert daily_review._normalize_best_etf_state(
+        {"error": "boom"}
+    )["state"] == "skip"
+
+
+def test_best_etf_table_is_compact_fixed_width_and_signed():
+    state = {
+        "state": "ok",
+        "rows": [
+            {
+                "sector": "Communication Services",
+                "symbol": "IYZ",
+                "provider": "iShares",
+                "sharpe": -0.8614,
+                "ret_6m": -0.0891,
+                "ret_3m": -0.0567,
+                "vs_spy_6m": -0.0699,
+                "cagr": -0.1702,
+            },
+            {
+                "sector": "Technology",
+                "symbol": "XLK",
+                "provider": "State Street",
+                "sharpe": 0.5885,
+                "ret_6m": -0.1486,
+                "ret_3m": -0.1167,
+                "vs_spy_6m": -0.1295,
+                "cagr": -0.2752,
+            },
+        ],
+    }
+    text = daily_review.format_report(
+        now=FIXED_NOW,
+        duration_s=1.0,
+        core_error=None,
+        report=fake_report(),
+        pruned={"pruned": {}},
+        hunt_state={"state": "ok", "qualified": 0, "rows": [], "error": None},
+        health_rows=[],
+        changes=[],
+        first_run=True,
+        best_etf_state=state,
+    )
+    section = text.split("=== BEST ETF per SECTOR ===")[1].split("=== PRUNED")[0]
+    lines = [line for line in section.splitlines() if line.strip()]
+    assert "Comm Svcs" in section
+    assert "Communication Services" not in section
+    assert "+0.5885" in section and "-0.8614" in section
+    assert "-8.91%" in section and "+5.58%" not in section
+    assert "6M ann %" in section
+    assert "CAGR" not in section
+    assert len({len(line) for line in lines[:4]}) == 1

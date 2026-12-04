@@ -1061,25 +1061,151 @@ def handle_strategy_backtest(args) -> int:
         return 1
 
 
-def handle_stock_screen(args) -> int:
+def _stage_screened_candidate(symbol: str, args) -> int:
+    """Compliance hook: stage a screened name into paper trading (rule: paper first).
+
+    Enforces the 25% single-stock concentration cap against current
+    holdings value BEFORE staging, so the screener can never become a
+    back door around the guardrails. Staging is paper-only - real capital
+    moves through the regular portfolio workflow.
+    """
+    from finance.risk_guardrails import validate_position_size
+
+    symbol = symbol.upper().strip()
+    dollars = float(getattr(args, "dollars", 100.0) or 100.0)
+    if dollars <= 0:
+        print("--dollars must be positive.", file=sys.stderr)
+        return 1
+
+    # Portfolio value for the cap check: holdings market value only
+    # (cash is excluded, which is the conservative direction for caps).
     try:
-        watchlist = ["SPY", "DIA", "QQQ", "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "TSLA", "META"]
-        print(f"Screening stock universe across {len(watchlist)} symbols...")
-        stock_data = {}
-        for sym in watchlist:
-            try:
-                stock_data[sym] = fetch_daily(sym)
-            except Exception:
-                pass
+        positions = load_portfolio()
+        prices = _fetch_current_prices(positions) if positions else {}
+        total = sum(
+            float(p.get("shares") or 0.0) * float(prices.get(str(p.get("symbol", "")).upper()) or 0.0)
+            for p in positions
+        )
+    except Exception as e:  # noqa: BLE001 - fail loud, never stage blind
+        print(f"Cannot verify concentration cap ({e}); not staging.", file=sys.stderr)
+        return 1
+    if total <= 0:
+        print("No valued holdings; cannot verify 25% cap. Not staging.", file=sys.stderr)
+        return 1
 
-        results = score_stocks(stock_data)
-        print("=== Multi-Factor Stock Screener (Momentum & Volatility) ===")
-        print(f"{'Rank':<5} | {'Ticker':<8} | {'Price':<10} | {'3M Mom':<10} | {'1M Mom':<10} | {'Vol':<10} | {'Score'}")
-        print("-" * 72)
-        for i, item in enumerate(results, 1):
-            print(f"{i:<5} | {item['ticker']:<8} | ${item['latest_price']:<9.2f} | {item['momentum_3m']:<+9.2f}% | {item['momentum_1m']:<+9.2f}% | {item['annualized_volatility']:<9.2f}% | {item['composite_score']:<.2f}")
+    allowed = validate_position_size(dollars, total, max_position_pct=25.0)
+    if allowed <= 0:
+        print(
+            f"Cap check: ${dollars:.2f} would breach the 25% single-stock cap "
+            f"(portfolio ${total:,.2f}). Not staging.",
+            file=sys.stderr,
+        )
+        return 1
+    if allowed < dollars:
+        print(
+            f"Cap check: ${dollars:.2f} exceeds 25% of ${total:,.2f}; "
+            f"clamping to ${allowed:.2f}."
+        )
+        dollars = allowed
 
-        push_context("Ran multi-factor stock screener")
+    try:
+        df = fetch_daily(symbol)
+        if df is None or df.empty:
+            print(f"No price data for {symbol}; not staging.", file=sys.stderr)
+            return 1
+        price = float(df["adjusted_close"].iloc[-1])
+        result = stage_for_paper_trade(
+            symbol,
+            price,
+            dollars=dollars,
+            source="screen",
+            note="staged from finance screen (paper-first gate)",
+        )
+    except Exception as e:
+        print(f"Staging failed: {e}", file=sys.stderr)
+        return 1
+
+    print(
+        f"STAGED (paper): {symbol} @ ${price:.2f} x {dollars:.2f} = "
+        f"{result.get('shares', round(dollars / price, 4))} shares"
+    )
+    print("Paper first - promote to real capital only after it proves out.")
+    return 0
+
+
+def handle_stock_screen(args) -> int:
+    """Broader-market screener: sector/purpose filters + actionability split."""
+    try:
+        from finance.stock_screener import screen
+
+        sector = getattr(args, "sector", None)
+        purpose = getattr(args, "purpose", None)
+        limit = int(getattr(args, "limit", 10) or 10)
+        verbose = bool(getattr(args, "verbose", False))
+
+        result = screen(sector=sector, purpose=purpose, limit=limit)
+        counts = result["counts"]
+        params = result["params"]
+
+        print("=== Broader-Market Stock Screener (momentum + GARP + purpose) ===")
+        scope = params["sector"] or "all sectors"
+        print(
+            f"Scope: {scope} | universe {counts['symbols_requested']} | "
+            f"priced {counts['priced']} | scored {counts['scored']}"
+        )
+        print(
+            f"Actionable {counts['presented']} | held {counts['held']} | "
+            f"hurdle {params['hurdle_rate']:g}%/yr"
+            + (f" | purpose={params['purpose']}" if params["purpose"] else "")
+        )
+        print()
+
+        def _line(item, rank):
+            tags = ",".join(item.get("purpose_tags") or []) or "-"
+            cagr = item.get("expected_return_pct")
+            cagr_txt = f"{cagr:+.1f}%" if cagr is not None else "n/a"
+            return (
+                f"{rank:<4} {item['symbol']:<7} {str(item.get('sector') or '-'):<22} "
+                f"${item['latest_price']:<9.2f} 3M {item['momentum_3m']:+7.2f}% "
+                f"2Y CAGR {cagr_txt:>8} score {item['composite_score']:>7.1f} [{tags}]"
+            )
+
+        rows = result["rows"]
+        if rows:
+            print("--- ACTIONABLE (purpose-tagged AND clears the hurdle) ---")
+            for i, item in enumerate(rows, 1):
+                print(_line(item, i))
+        else:
+            print("No actionable candidates this run.")
+
+        held = result["held"]
+        if held and verbose:
+            print(f"--- HELD (retained, not presented; {len(held)}) ---")
+            for item in held:
+                reasons = (
+                    ",".join(item.get("actionability", {}).get("reasons") or [])
+                    or "unspecified"
+                )
+                print(_line(item, "-") + f"  held: {reasons}")
+        elif held:
+            print(
+                f"({len(held)} candidate(s) held - not actionable; "
+                "rerun with --verbose to inspect)"
+            )
+
+        if counts.get("no_fundamentals"):
+            print(
+                f"({counts['no_fundamentals']} symbol(s) held: no fundamentals; "
+                "use --verbose)"
+            )
+        print()
+        print(result["compliance"])
+
+        stage = getattr(args, "stage", None)
+        if stage:
+            return _stage_screened_candidate(stage, args)
+
+        push_context("Ran broader-market stock screener")
         return 0
     except Exception as e:
         print(f"Error running screener: {e}", file=sys.stderr)
@@ -1701,12 +1827,16 @@ def handle_hunt(args) -> int:
     sectors = ", ".join(
         f"{s['symbol']} ({s['classification']})" for s in result["top_sectors"]
     )
-    print(f"Top sectors: {sectors}")
+    print(f"Top sectors (context only - all sectors screened): {sectors}")
     print(
         f"Candidates screened: {result['candidates_screened']} "
         f"(after prune filter: {result['candidates_after_prune_filter']})"
     )
     print(f"Qualified: {len(result['qualified'])}")
+
+    def _pct(value) -> str:
+        return f"{value:.1%}" if value is not None else "n/a"
+
     for c in result["qualified"]:
         gate = c["etf_gate"]
         garp = c["garp"]
@@ -1715,8 +1845,9 @@ def handle_hunt(args) -> int:
             f"sector={c['sector']} etf={c['etf']}"
         )
         print(
-            f"         sharpe {gate['symbol_sharpe']} vs {gate['etf_sharpe']} | "
-            f"cagr {gate['symbol_cagr']:.1%} vs {gate['etf_cagr']:.1%} | "
+            f"         sharpe {gate['symbol_sharpe']} vs {gate['best_etf_sharpe']} "
+            f"({gate['best_etf']}) | "
+            f"6M ann. {_pct(gate.get('symbol_cagr'))} vs {_pct(gate.get('best_etf_cagr'))} | "
             f"PEG {garp['peg_ratio']}"
         )
     print(f"Rejected: {result['rejected_count']}")
@@ -1925,8 +2056,52 @@ def build_parser() -> argparse.ArgumentParser:
     bt_parser.add_argument("--slow", type=int, default=50, help="Slow SMA window (default 50)")
     bt_parser.set_defaults(func=handle_strategy_backtest)
 
-    # screen subcommand
-    screen_parser = subparsers.add_parser("screen", help="Screen stock universe using multi-factor model (Momentum & Volatility)")
+    # screen subcommand (broader-market: sector universe + purpose tags + actionability)
+    screen_parser = subparsers.add_parser(
+        "screen",
+        help="Screen the broader market by sector/purpose (momentum + GARP + purpose tags)",
+    )
+    screen_parser.add_argument(
+        "--sector",
+        choices=[
+            "Technology",
+            "Financial Services",
+            "Healthcare",
+            "Energy",
+            "Industrials",
+            "Consumer Defensive",
+            "Consumer Cyclical",
+            "Utilities",
+            "Real Estate",
+            "Basic Materials",
+            "Communication Services",
+        ],
+        help="Restrict the universe to one sector",
+    )
+    screen_parser.add_argument(
+        "--purpose",
+        choices=["value", "wealth", "safety"],
+        help="Present only candidates carrying this purpose tag",
+    )
+    screen_parser.add_argument(
+        "--limit", type=int, default=10, help="Max actionable rows to present (default 10)"
+    )
+    screen_parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Also show held (non-actionable) candidates and why they are held",
+    )
+    screen_parser.add_argument(
+        "--stage",
+        metavar="SYM",
+        help="Stage a symbol into the PAPER ledger after the 25%% cap check",
+    )
+    screen_parser.add_argument(
+        "--dollars",
+        type=float,
+        default=100.0,
+        help="Paper notional for --stage (default 100; clamped to the 25%% cap)",
+    )
     screen_parser.set_defaults(func=handle_stock_screen)
 
     # report subcommand

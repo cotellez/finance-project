@@ -423,6 +423,40 @@ def _fmt_pct(v: Optional[float]) -> str:
     return f"{v * 100:+.1f}%" if v is not None else "n/a"
 
 
+# Compact BEST-ETF table: abbreviations keep every sector inside one column.
+_BEST_ETF_SECTOR_WIDTH = 11
+_SECTOR_ABBREV = {
+    "Technology": "Tech",
+    "Financial Services": "Fin Svcs",
+    "Healthcare": "Health",
+    "Energy": "Energy",
+    "Industrials": "Industrials",
+    "Consumer Defensive": "Cons Def",
+    "Consumer Cyclical": "Cons Cyc",
+    "Utilities": "Utilities",
+    "Real Estate": "Real Est",
+    "Basic Materials": "Materials",
+    "Communication Services": "Comm Svcs",
+}
+
+
+def _short_sector(sector: Any) -> str:
+    name = str(sector or "")
+    return (_SECTOR_ABBREV.get(name) or name[:_BEST_ETF_SECTOR_WIDTH])[:_BEST_ETF_SECTOR_WIDTH]
+
+
+def _normalize_best_etf_state(value: Any) -> Dict[str, Any]:
+    """One canonical shape for the BEST-ETF section: state + rows/errors."""
+    if not isinstance(value, dict):
+        return {"state": "skip", "rows": [], "errors": [], "error": "invalid state"}
+    out = dict(value)
+    out.setdefault("rows", [])
+    out.setdefault("errors", [])
+    if not out.get("state"):
+        out["state"] = "skip" if out.get("error") else "ok"
+    return out
+
+
 def _fmt_money(v: Optional[float]) -> str:
     return f"${v:,.2f}" if v is not None else "-"
 
@@ -441,6 +475,7 @@ def format_report(
     risk_state: Optional[Dict[str, Any]] = None,
     earnings_rows: Optional[List[Dict[str, Any]]] = None,
     alerts_state: Optional[Dict[str, Any]] = None,
+    best_etf_state: Optional[Dict[str, Any]] = None,
 ) -> str:
     lines: List[str] = []
     status = f"FAIL ({core_error})" if core_error else "OK"
@@ -611,6 +646,45 @@ def format_report(
             f"{_fmt_pct(row.get('rs_composite')):>10} "
             f"{row.get('classification', ''):<20}"
         )
+    lines.append("")
+
+    # Best ETF per Sector table (compact fixed-width; ranked by 126-day
+    # Sharpe - the same window the hunter gate uses).
+    best_etf_state_norm = _normalize_best_etf_state(best_etf_state)
+
+    def _signed_pct(value: Any) -> str:
+        return f"{float(value):+.2%}" if value is not None else "n/a"
+
+    lines.append("=== BEST ETF per SECTOR ===")
+    if best_etf_state_norm.get("state") == "ok" and best_etf_state_norm.get("rows"):
+        rows = best_etf_state_norm["rows"]
+        sorted_rows = sorted(rows, key=lambda r: r.get("sharpe") or 0, reverse=True)
+        header = (
+            f"{'Sector':<{_BEST_ETF_SECTOR_WIDTH}} {'ETF':<5} {'Provider':<13} "
+            f"{'Sharpe':>8} {'6M %':>8} {'3M %':>8} {'vsSPY %':>9} {'6M ann %':>10}"
+        )
+        lines.append(header)
+        lines.append("-" * len(header))
+        for r in sorted_rows:
+            sharpe_raw = r.get("sharpe")
+            sharpe = f"{float(sharpe_raw):+.4f}" if sharpe_raw is not None else "n/a"
+            lines.append(
+                f"{_short_sector(r.get('sector')):<{_BEST_ETF_SECTOR_WIDTH}} "
+                f"{str(r.get('symbol') or ''):<5} {str(r.get('provider') or ''):<13} "
+                f"{sharpe:>8} {_signed_pct(r.get('ret_6m')):>8} "
+                f"{_signed_pct(r.get('ret_3m')):>8} "
+                f"{_signed_pct(r.get('vs_spy_6m')):>9} "
+                f"{_signed_pct(r.get('cagr')):>10}"
+            )
+        best = sorted_rows[0]
+        best_sharpe = best.get("sharpe")
+        best_txt = f"{float(best_sharpe):+.4f}" if best_sharpe is not None else "n/a"
+        lines.append(
+            f"  Best: {best.get('symbol', 'N/A')} ({_short_sector(best.get('sector'))}) "
+            f"Sharpe={best_txt}"
+        )
+    else:
+        lines.append("  No best ETF data available this run.")
     lines.append("")
 
     pruned_map = pruned.get("pruned", {}) if pruned else {}
@@ -939,6 +1013,19 @@ def main(
     changes = diff_summaries(prev, summary) if prev else []
 
     duration = time.monotonic() - t0
+
+    # Best ETF per sector - curated universe (34 ETFs + SPY, Provider metadata).
+    # Isolated bulk fetch with its own hard cap; one failure never fails the run.
+    best_etf_state: Any = {"state": "skip", "error": "not_run"}
+    try:
+        from finance.etf_universe import best_etf_per_sector
+
+        best_etf_state = best_etf_per_sector()
+    except Exception as e:  # noqa: BLE001 - degrade gracefully
+        logger.warning("Best ETF per sector unavailable (%s); omitting table.", e)
+        best_etf_state = {"state": "skip", "error": f"{type(e).__name__}: {e}"}
+    best_etf_state = _normalize_best_etf_state(best_etf_state)
+
     report_text = format_report(
         now=now,
         duration_s=duration,
@@ -953,6 +1040,7 @@ def main(
         risk_state=risk_state,
         earnings_rows=earnings_rows,
         alerts_state=alerts_state,
+        best_etf_state=best_etf_state,
     )
 
     ts = f"{now:%Y-%m-%d %H:%M:%S}"
