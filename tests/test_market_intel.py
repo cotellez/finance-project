@@ -519,7 +519,7 @@ def test_run_hunt_filters_pruned_and_reports(monkeypatch):
     )
     monkeypatch.setattr(
         "finance.hunter.evaluate_candidate",
-        lambda symbol, info=None, df=None: (
+        lambda symbol, info=None, df=None, frame_cache=None: (
             {"symbol": symbol, "qualified": True, "signals": ["volume_surge"]}
             if symbol == "AAA"
             else {"symbol": symbol, "qualified": False, "flag": "no_momentum_signal"}

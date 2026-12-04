@@ -76,6 +76,74 @@ def fetch_daily(symbol: str, period: str = DEFAULT_PERIOD, interval: str = DEFAU
     return df
 
 
+def fetch_frames_bulk(
+    symbols: list,
+    period: str = DEFAULT_PERIOD,
+    interval: str = DEFAULT_INTERVAL,
+    max_workers: int = 8,
+    max_symbols: int = 64,
+    fetcher=None,
+) -> dict:
+    """Fetch daily frames for many symbols with a bounded thread pool.
+
+    Fetch-budget helper for the expanded ETF universe and the stock
+    screener: one bounded parallel pass instead of N serial round trips.
+
+    - Symbols are de-duplicated (order preserved) and truncated to
+      ``max_symbols`` with a loud warning - the cap is a hard per-run
+      budget, never a silent slowdown.
+    - Per-symbol isolation: a failure drops that symbol only and is
+      logged; the caller receives every frame that did load.
+    - ``fetcher`` exists for offline tests (repo rule 4); it must accept
+      ``(symbol, period=..., interval=...)`` like :func:`fetch_daily`.
+    """
+    fetch = fetcher or fetch_daily
+    unique: list = []
+    for sym in symbols or []:
+        s = str(sym).upper().strip()
+        if s and s not in unique:
+            unique.append(s)
+    if not unique:
+        return {}
+    if len(unique) > max_symbols:
+        logger.warning(
+            "Fetch budget cap hit: %d symbols requested, keeping first %d.",
+            len(unique),
+            max_symbols,
+        )
+        unique = unique[:max_symbols]
+
+    def _one(sym: str):
+        try:
+            return fetch(sym, period=period, interval=interval)
+        except Exception as e:  # noqa: BLE001 - per-symbol isolation
+            logger.warning("Frame fetch failed for %s: %s", sym, e)
+            return None
+
+    frames: dict = {}
+    if len(unique) == 1:
+        df = _one(unique[0])
+        if df is not None and not df.empty:
+            frames[unique[0]] = df
+        return frames
+
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    workers = max(1, min(max_workers, len(unique)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_one, sym): sym for sym in unique}
+        for fut in as_completed(futures):
+            sym = futures[fut]
+            try:
+                df = fut.result()
+            except Exception as e:  # noqa: BLE001 - defensive
+                logger.warning("Frame fetch failed for %s: %s", sym, e)
+                continue
+            if df is not None and not df.empty:
+                frames[sym] = df
+    return frames
+
+
 def fetch_daily_with_fallback(
     symbol: str,
     period: str = DEFAULT_PERIOD,

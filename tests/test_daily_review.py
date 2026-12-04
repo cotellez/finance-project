@@ -22,6 +22,23 @@ spec.loader.exec_module(daily_review)
 FIXED_NOW = datetime(2026, 11, 3, 7, 0, 0)
 
 
+def frame_with_closes(closes):
+    """Frame with explicit close series so the last two bars are known."""
+    idx = pd.bdate_range("2026-06-01", periods=len(closes), freq="B")
+    close = pd.Series(list(closes), index=idx)
+    return pd.DataFrame(
+        {
+            "open": close,
+            "high": close * 1.005,
+            "low": close * 0.995,
+            "close": close,
+            "adjusted_close": close,
+            "volume": np.full(len(closes), 1_000_000.0),
+        },
+        index=idx,
+    )
+
+
 def make_df(n=60, start=100.0, end=110.0):
     prices = np.linspace(start, end, n)
     idx = pd.date_range("2026-06-01", periods=n, freq="B")
@@ -81,7 +98,7 @@ def fake_stop_fn(df, **kwargs):
 @pytest.fixture
 def offline(monkeypatch):
     """Patch every network/IO entry point; capture toast + push calls."""
-    calls = {"toast": [], "push": 0}
+    calls = {"toast": [], "push": 0, "stage": []}
 
     monkeypatch.setattr(daily_review, "build_sector_report", fake_report)
     monkeypatch.setattr(daily_review, "load_prune_list", lambda: {"pruned": {}})
@@ -102,6 +119,8 @@ def offline(monkeypatch):
     )
     monkeypatch.setattr(daily_review, "fetch_daily", lambda sym, *a, **k: make_df())
     monkeypatch.setattr(daily_review, "atr_trailing_stop", fake_stop_fn)
+    monkeypatch.setattr(daily_review, "fetch_earnings_date", lambda sym: None)
+    monkeypatch.setattr(daily_review, "list_alerts", lambda *a, **k: [])
     monkeypatch.setattr(
         daily_review,
         "toast",
@@ -383,8 +402,318 @@ def test_toast_escapes_quotes():
     assert "it''s fine" in seen["cmd"][-1]
 
 
-def test_bat_launcher_content():
-    text = (ROOT / "daily_review.bat").read_text(encoding="utf-8", errors="replace")
-    assert "py -3 scripts\\daily_review.py" in text
-    assert "PYTHONIOENCODING=utf-8" in text
-    assert "finance-project" in text
+def test_no_legacy_bat_launcher_with_hardcoded_user_path():
+    # The retired .bat hardcoded C:\Users\dcatsuser\... (the old PC's user)
+    # and `py -3`; it was dead on this machine and duplicated the Task
+    # Scheduler job. Launchers are now absolute-path Python actions
+    # (AGENTS.md rule 15) - no repo-local shell wrapper should reappear.
+    assert not (ROOT / "daily_review.bat").exists()
+
+
+def test_scheduled_task_repair_uses_absolute_interpreter():
+    text = (ROOT / "scripts" / "fix_scheduled_tasks.ps1").read_text(encoding="utf-8")
+    assert "Python312\\python.exe" in text
+    assert "-X utf8" in text
+    assert "DisallowStartIfOnBatteries = $false" in text
+    assert "StartWhenAvailable = $true" in text
+
+
+# ---------------------------------------------------------------------------
+# New-skill sections (risk / earnings / alerts)
+# ---------------------------------------------------------------------------
+def long_uptrend_df(n=300, end=110.0, volume=None):
+    """Long rising frame: uptrend, near 60-bar highs (breakout-ish), volume flat."""
+    prices = np.linspace(80.0, end, n)
+    idx = pd.bdate_range("2025-01-01", periods=n)
+    df = pd.DataFrame(
+        {
+            "open": prices,
+            "high": prices * 1.01,
+            "low": prices * 0.99,
+            "close": prices,
+            "adjusted_close": prices,
+            "volume": np.full(n, volume if volume is not None else 1_000_000.0),
+        },
+        index=idx,
+    )
+    return df
+
+
+def test_fetch_frames_isolates_symbol_errors():
+    calls = []
+
+    def fetch(sym):
+        calls.append(sym)
+        if sym == "BAD":
+            raise RuntimeError("down")
+        return make_df()
+
+    frames = daily_review.fetch_frames(["GOOD", "BAD"], fetch_df=fetch)
+    assert "GOOD" in frames and "BAD" not in frames
+    assert calls == ["GOOD", "BAD"]
+
+
+def test_risk_dashboard_ok_and_excludes_missing_loudly():
+    frames = {"SCHD": make_df()}
+    holdings = [
+        {"symbol": "SCHD", "shares": 106.0, "cost_basis": 34.23},
+        {"symbol": "GHOST", "shares": 5.0, "cost_basis": 10.0},
+    ]
+    state = daily_review.risk_dashboard(holdings, frames)
+    assert state["state"] == "ok"
+    assert state["missing"] == ["GHOST"]
+    assert state["summary"]["excluded_symbols"] == ["GHOST"]
+    assert len(state["summary"]["positions"]) == 1
+
+
+def test_risk_dashboard_skips_when_no_frames():
+    state = daily_review.risk_dashboard(
+        [{"symbol": "SCHD", "shares": 1.0, "cost_basis": 34.0}], {}
+    )
+    assert state["state"] == "skip"
+
+
+def test_earnings_headsup_window_filter(monkeypatch):
+    monkeypatch.setattr(
+        daily_review,
+        "fetch_earnings_date",
+        lambda sym: {"NEAR": "2026-11-08", "FAR": "2027-06-01", "BAD": "not-a-date"}[sym],
+    )
+    holdings = [{"symbol": "NEAR"}, {"symbol": "FAR"}, {"symbol": "BAD"}]
+    rows = daily_review.earnings_headsup(holdings, now=FIXED_NOW, within_days=10)
+    syms = [r["symbol"] for r in rows]
+    assert syms == ["NEAR"]
+    assert rows[0]["days"] == 5
+
+
+def test_alerts_section_none_when_no_alerts(monkeypatch):
+    monkeypatch.setattr(daily_review, "list_alerts", lambda *a, **k: [])
+    assert daily_review.alerts_section({}) is None
+
+
+def test_alerts_section_reports_with_injected_prices(monkeypatch):
+    captured = {}
+
+    def fake_check(prices=None, db_path=None, fetch=True):
+        captured["prices"] = prices
+        captured["fetch"] = fetch
+        return {
+            "triggered": [],
+            "still_active": [{"symbol": "SCHD", "direction": "above", "price": 50}],
+            "expired": [],
+            "errors": [],
+        }
+
+    monkeypatch.setattr(daily_review, "list_alerts", lambda *a, **k: [{"id": 1}])
+    monkeypatch.setattr(daily_review, "check_alerts", fake_check)
+    state = daily_review.alerts_section({"SCHD": make_df(end=36.0)})
+    assert captured["prices"]["SCHD"] == 36.0
+    assert captured["fetch"] is False
+    assert state["still_active"]
+
+
+def test_attach_exit_plans_adds_plan_to_flagged_rows():
+    holdings = [{"symbol": "AAA", "shares": 10.0, "cost_basis": 50.0}]
+    frames = {"AAA": long_uptrend_df(end=45.0)}
+
+    def fixed_stop(df, **kwargs):
+        out = df.copy()
+        out["trailing_stop"] = 50.0
+        return out
+
+    rows = daily_review.compute_health(
+        holdings, fetch_df=lambda s: frames["AAA"], stop_fn=fixed_stop
+    )
+    assert rows[0]["status"] in _ACTION_TEST_STATUSES
+    daily_review.attach_exit_plans(rows, holdings, frames)
+    assert rows[0].get("exit_plan", {}).get("stop") is not None
+    assert "action" in rows[0]["exit_plan"]
+
+
+_ACTION_TEST_STATUSES = ("BREACHED", "NEAR_STOP")
+
+
+def test_main_reports_risk(offline, tmp_path):
+    rc = daily_review.main(reports_dir=tmp_path, now=FIXED_NOW)
+    assert rc == 0
+    latest = (tmp_path / "latest.txt").read_text(encoding="utf-8")
+    assert "RISK DASHBOARD" in latest
+    assert "heat" in latest
+    status = (tmp_path / "STATUS.txt").read_text(encoding="utf-8")
+    assert "risk=" in status
+
+
+def test_main_no_risk_flag_disables_dashboard(offline, tmp_path):
+    rc = daily_review.main(reports_dir=tmp_path, now=FIXED_NOW, no_risk=True)
+    assert rc == 0
+    status = (tmp_path / "STATUS.txt").read_text(encoding="utf-8")
+    assert "risk=off" in status
+
+
+def test_main_alerts_section_renders_only_when_defined(offline, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        daily_review,
+        "list_alerts",
+        lambda *a, **k: [{"id": 1, "symbol": "SCHD", "direction": "below", "price": 100}],
+    )
+    monkeypatch.setattr(
+        daily_review,
+        "check_alerts",
+        lambda prices=None, db_path=None, fetch=True: {
+            "triggered": [],
+            "still_active": [],
+            "expired": [],
+            "errors": [{"symbol": "SCHD", "alert_id": 1, "error": "No injected price for 'SCHD'."}],
+        },
+    )
+    daily_review.main(reports_dir=tmp_path, now=FIXED_NOW)
+    latest = (tmp_path / "latest.txt").read_text(encoding="utf-8")
+    assert "PRICE ALERTS" in latest
+    assert "No injected price" in latest
+
+
+def test_health_uses_shared_frames(monkeypatch):
+    frames = {"AAA": make_df(end=110.0)}
+    fetch_calls = []
+
+    def fetch(sym):
+        fetch_calls.append(sym)
+        return None
+
+    holdings = [{"symbol": "AAA", "shares": 1.0}]
+    rows = daily_review.compute_health(holdings, fetch_df=fetch, frames=frames)
+    assert rows[0]["status"] == "OK"
+    assert fetch_calls == []  # frames honored, no re-fetch
+
+    rows2 = daily_review.compute_health(
+        [{"symbol": "MISSING", "shares": 1.0}], fetch_df=fetch, frames=frames
+    )
+    assert rows2[0]["status"] == "NO_DATA"
+    assert rows2[0]["detail"] == "no price data"
+
+
+
+
+# ---------------------------------------------------------------------------
+# Portfolio performance section (day P&L, benchmark, commentary bullets)
+# ---------------------------------------------------------------------------
+def test_portfolio_performance_day_and_unrealized():
+    frames = {
+        "AAA": frame_with_closes([98.0, 100.0, 110.0]),
+        "SPY": frame_with_closes([99.0, 100.0, 102.0]),
+    }
+    holdings = [{"symbol": "AAA", "shares": 10.0, "cost_basis": 90.0}]
+    perf = daily_review.portfolio_performance(holdings, frames)
+    assert len(perf["rows"]) == 1
+    row = perf["rows"][0]
+    assert row["close"] == pytest.approx(110.0)
+    assert row["prev_close"] == pytest.approx(100.0)
+    assert row["day_pct"] == pytest.approx(0.10)
+    assert row["day_pl"] == pytest.approx(100.0)
+    assert row["unrealized_pl"] == pytest.approx(200.0)
+    assert row["unrealized_pct"] == pytest.approx(110.0 / 90.0 - 1.0)
+    # Benchmark + spread
+    assert perf["benchmark"]["day_pct"] == pytest.approx(0.02)
+    assert perf["spread"] == pytest.approx(0.08)
+    assert perf["day_pl"] == pytest.approx(100.0)
+    assert perf["market_value"] == pytest.approx(1100.0)
+
+
+def test_portfolio_performance_excludes_missing_loudly():
+    frames = {"AAA": make_df(end=110.0)}
+    holdings = [
+        {"symbol": "AAA", "shares": 1.0, "cost_basis": 100.0},
+        {"symbol": "GHOST", "shares": 1.0, "cost_basis": 100.0},
+    ]
+    perf = daily_review.portfolio_performance(holdings, frames)
+    assert len(perf["rows"]) == 1
+    assert perf["missing"] == ["GHOST"]
+
+
+def test_report_renders_performance_table_and_bullets():
+    frames = {
+        "AAA": frame_with_closes([98.0, 100.0, 110.0]),
+        "SPY": frame_with_closes([99.0, 100.0, 102.0]),
+    }
+    holdings = [{"symbol": "AAA", "shares": 10.0, "cost_basis": 90.0}]
+    perf = daily_review.portfolio_performance(holdings, frames)
+    text = daily_review.format_report(
+        now=FIXED_NOW,
+        duration_s=1.0,
+        core_error=None,
+        report=fake_report(),
+        pruned={"pruned": {}},
+        hunt_state={"state": "ok", "qualified": 0, "rows": [], "error": None},
+        health_rows=[],
+        changes=[],
+        first_run=True,
+        performance=perf,
+    )
+    assert "PORTFOLIO PERFORMANCE" in text
+    assert "Close (prev -> now)" in text
+    assert "100.00 -> 110.00" in text
+    assert "Benchmark SPY" in text
+    assert "outperformed" in text
+    assert "Day P&L:" in text
+    assert "Unrealized" in text
+    assert "Every holding is above its cost basis" in text
+
+
+def test_normalize_best_etf_state_is_one_canonical_path():
+    assert daily_review._normalize_best_etf_state(None)["state"] == "skip"
+    assert daily_review._normalize_best_etf_state("bad")["state"] == "skip"
+    assert daily_review._normalize_best_etf_state(
+        {"rows": [{"symbol": "XLK"}]}
+    )["state"] == "ok"
+    assert daily_review._normalize_best_etf_state(
+        {"error": "boom"}
+    )["state"] == "skip"
+
+
+def test_best_etf_table_is_compact_fixed_width_and_signed():
+    state = {
+        "state": "ok",
+        "rows": [
+            {
+                "sector": "Communication Services",
+                "symbol": "IYZ",
+                "provider": "iShares",
+                "sharpe": -0.8614,
+                "ret_6m": -0.0891,
+                "ret_3m": -0.0567,
+                "vs_spy_6m": -0.0699,
+                "cagr": -0.1702,
+            },
+            {
+                "sector": "Technology",
+                "symbol": "XLK",
+                "provider": "State Street",
+                "sharpe": 0.5885,
+                "ret_6m": -0.1486,
+                "ret_3m": -0.1167,
+                "vs_spy_6m": -0.1295,
+                "cagr": -0.2752,
+            },
+        ],
+    }
+    text = daily_review.format_report(
+        now=FIXED_NOW,
+        duration_s=1.0,
+        core_error=None,
+        report=fake_report(),
+        pruned={"pruned": {}},
+        hunt_state={"state": "ok", "qualified": 0, "rows": [], "error": None},
+        health_rows=[],
+        changes=[],
+        first_run=True,
+        best_etf_state=state,
+    )
+    section = text.split("=== BEST ETF per SECTOR ===")[1].split("=== PRUNED")[0]
+    lines = [line for line in section.splitlines() if line.strip()]
+    assert "Comm Svcs" in section
+    assert "Communication Services" not in section
+    assert "+0.5885" in section and "-0.8614" in section
+    assert "-8.91%" in section and "+5.58%" not in section
+    assert "6M ann %" in section
+    assert "CAGR" not in section
+    assert len({len(line) for line in lines[:4]}) == 1

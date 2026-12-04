@@ -1,0 +1,22 @@
+#!/bin/sh
+# Pre-commit test gate: no commit lands unless the offline suite passes.
+# Versioned source: .githooks/pre-commit   Installed: .git/hooks/pre-commit
+# Install per clone:  cp .githooks/pre-commit .git/hooks/pre-commit
+# Explicit override (discouraged):  git commit --no-verify
+echo "pre-commit: running offline test suite..."
+
+if command -v python >/dev/null 2>&1; then
+    PY=python
+elif command -v python3 >/dev/null 2>&1; then
+    PY=python3
+else
+    echo "pre-commit: python not found - commit blocked (use --no-verify to override)" >&2
+    exit 1
+fi
+
+if ! "$PY" -m pytest tests/ -q; then
+    echo "pre-commit: TESTS FAILED - commit blocked (use --no-verify to override)" >&2
+    exit 1
+fi
+
+echo "pre-commit: tests passed"

@@ -109,8 +109,17 @@ def save_ledger(
 
 
 def paper_buy(symbol: str, price: float, shares: float, db_path: Path | None = None, max_position_pct: float = 25.0,
-              max_etf_position_pct: float | None = None, is_etf: bool = False) -> dict:
-    """Execute a simulated buy, enforcing position concentration limits."""
+              max_etf_position_pct: float | None = None, is_etf: bool = False,
+              source: str | None = None, note: str | None = None) -> dict:
+    """Execute a simulated buy, enforcing position concentration limits.
+
+    ``source``/``note`` are optional provenance tags (e.g. source='feature_trial'
+    for entries opened by the entry-timer trials flow). They are recorded on
+    the fill and on the position (first open only). Tags are metadata for the
+    trial scoreboard only; they never influence sizing, valuation, or the
+    real-money guardrails (same firewall principle as watchlist sandbox
+    predictions).
+    """
     db_path = resolve_path(db_path, DEFAULT_LEDGER)
     try:
         price = float(price)
@@ -151,7 +160,12 @@ def paper_buy(symbol: str, price: float, shares: float, db_path: Path | None = N
             pos["shares"] = total_shares
             pos["avg_price"] = total_cost / total_shares if total_shares > 0 else 0.0
         else:
-            ledger["positions"][symbol] = {"shares": shares, "avg_price": price}
+            new_pos = {"shares": shares, "avg_price": price}
+            if source:
+                new_pos["source"] = str(source)
+            if note:
+                new_pos["note"] = str(note)
+            ledger["positions"][symbol] = new_pos
 
         fill = {
             "ts": _now(),
@@ -160,6 +174,10 @@ def paper_buy(symbol: str, price: float, shares: float, db_path: Path | None = N
             "price": round(price, 4),
             "shares": round(shares, 4),
         }
+        if source:
+            fill["source"] = str(source)
+        if note:
+            fill["note"] = str(note)
         ledger["fills"].append(fill)
         save_ledger(
             ledger,

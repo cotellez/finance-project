@@ -16,6 +16,8 @@ memory_short.json
 memory_long.json
 portfolio.json
 paper_trading.json
+alerts.json
+budget.json
 
 # Daily briefing output (local Task Scheduler run)
 daily_reports/

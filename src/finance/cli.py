@@ -26,6 +26,8 @@ from finance.memory import (
 )
 from finance.stock_data import fetch_daily
 from finance.indicators import analyze_market_data
+from finance.alerts import add_alert, list_alerts, remove_alert, check_alerts
+from finance.insider_tracker import insider_report
 from finance.portfolio import (
     load_portfolio,
     add_position,
@@ -39,6 +41,8 @@ from finance.reports import generate_market_briefing
 from finance.watchlist import load_watchlist, add_prediction, evaluate_watchlist
 from finance.tax_lots import load_tax_lots, add_tax_lot, realize_tax_lots
 from finance.dividends import analyze_portfolio_dividends
+from finance.hurdle import hurdle_report, render_hurdle_report
+from finance.wrappers import compare_wrappers, render_wrapper_report
 from finance.rebalance import calculate_portfolio_drift, generate_rebalance_orders
 from finance.sector_rotation import BENCHMARK, build_sector_report
 from finance.pruner import (
@@ -205,6 +209,222 @@ def handle_summary(args, db_path: Path | None = None) -> int:
     return 0
 
 
+# Alert CLI handlers
+def handle_alert_add(args) -> int:
+    try:
+        alert = add_alert(args.symbol, args.direction, args.price, note=args.note, expires=args.expires)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    push_context(f"Added {args.direction} alert on {alert['symbol']} @ ${alert['price']:.2f}")
+    print(f"Alert #{alert['id']} added: {alert['symbol']} {alert['direction']} ${alert['price']:.2f}")
+    if alert.get("note"):
+        print(f"Note: {alert['note']}")
+    return 0
+
+
+def handle_alert_list(args) -> int:
+    alerts = list_alerts(include_triggered=args.all)
+    if not alerts:
+        print("No alerts." + ("" if args.all else " (use --all to include triggered)"))
+        return 0
+    print(f"{'ID':<4} | {'Symbol':<8} | {'Dir':<5} | {'Target':<10} | {'Status':<12} | Note")
+    print("-" * 68)
+    for a in alerts:
+        if a.get("triggered"):
+            status = f"TRIGGERED @ {a['triggered_price']:.2f}"
+        else:
+            status = f"active (exp {a['expires']})" if a.get("expires") else "active"
+        print(f"{a['id']:<4} | {a['symbol']:<8} | {a['direction']:<5} | {a['price']:<10.2f} | {status:<12} | {a.get('note', '')}")
+    return 0
+
+
+def handle_alert_check(args) -> int:
+    try:
+        res = check_alerts()
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    for e in res["errors"]:
+        print(f"[error] {e['symbol']} alert #{e['alert_id']}: {e['error']}", file=sys.stderr)
+    for x in res["expired"]:
+        print(f"expired: #{x['id']} {x['symbol']} {x['direction']} ${x['price']:.2f} (dropped)")
+    if res["triggered"]:
+        for t in res["triggered"]:
+            note = f" ({t['note']})" if t.get("note") else ""
+            print(f"TRIGGERED #{t['id']} {t['symbol']} {t['direction']} ${t['price']:.2f} - now ${t['triggered_price']:.2f}{note}")
+    else:
+        print(f"No triggers. {len(res['still_active'])} alert(s) still active.")
+    push_context(f"Checked price alerts: {len(res['triggered'])} triggered")
+    return 0
+
+
+def handle_alert_remove(args) -> int:
+    try:
+        removed = remove_alert(args.id)
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    if removed is None:
+        print(f"No alert with id {args.id}.")
+        return 1
+    print(f"Removed alert #{args.id} ({removed['symbol']} {removed['direction']} ${removed['price']:.2f})")
+    return 0
+
+
+def handle_insider(args) -> int:
+    report = insider_report(args.symbol, include_congress=not args.no_congress)
+    symbol = report["symbol"]
+    print(f"=== Insider report: {symbol} ===")
+    print("Sources: public disclosures (yfinance + CapitolTrades). Research only - NOT financial advice.")
+    insiders = report["insiders"]
+    if insiders["status"] == "ok":
+        s = insiders["summary"]
+        print(
+            f"Company insiders: {s.get('rows_returned', 0)} recent rows | "
+            f"buys {s.get('buys', 0)} / sells {s.get('sells', 0)} | "
+            f"net shares (recent): {s.get('net_shares', 0):+,.0f}"
+        )
+        for t in insiders["recent"][:10]:
+            shares = f"{t['shares']:,.0f}" if t["shares"] is not None else "n/a"
+            print(f"  {t['date'][:10]} {t['type']:<14} {shares:>14} {t['insider'][:28]:<28} {t['title'][:24]}")
+    else:
+        print(f"Company insiders: unavailable ({insiders.get('error', 'no data')})")
+    congress = report.get("congress")
+    if congress:
+        if congress["status"] == "ok":
+            c = congress["summary"]
+            print(f"Congressional disclosures: {c['count']} recent | buys {c['buys']} / sells {c['sells']}")
+            for t in congress["trades"][:10]:
+                print(
+                    f"  {t['date'][:10]} {t['type']:<12} {t['politician'][:24]:<24} "
+                    f"{t['party']:<3} {t['chamber']:<6} {t['amount_range']}"
+                )
+        else:
+            print(f"Congressional disclosures: unavailable - {congress.get('note', '')}")
+    push_context(f"Ran insider report for {symbol}")
+    return 0
+
+
+# Exit planner & portfolio risk manager CLI handlers
+def handle_exit(args) -> int:
+    from finance.exits import exit_plan
+    from finance.portfolio import load_portfolio
+    from finance.stock_data import fetch_daily
+
+    shares, cost = args.shares, args.cost
+    if shares is None or cost is None:
+        try:
+            pos = next((p for p in load_portfolio() if p["symbol"].upper() == args.symbol.upper()), None)
+        except Exception as e:
+            print(f"Error loading portfolio: {e}", file=sys.stderr)
+            return 1
+        if pos is None:
+            print(f"Error: {args.symbol} is not in the portfolio; pass --shares and --cost.", file=sys.stderr)
+            return 1
+        shares, cost = pos["shares"], pos["cost_basis"]
+    try:
+        df = fetch_daily(args.symbol, period="1y")
+        plan = exit_plan(df, shares=shares, cost_basis=cost, atr_multiple=args.atr)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    print(f"=== Exit plan: {args.symbol.upper()} ({shares:g} sh @ ${cost:,.2f}) ===")
+    print(f"Price {plan['price']:.2f} | P/L ${plan['unrealized_pl']:+,.2f} | state: {plan['state']}")
+    print(f"ATR14 {plan['atr14']} | trailing stop {plan['stop']} | open risk ${plan['open_risk_dollars']:,.2f}")
+    if plan["stop_breached"]:
+        print("  !! Price is BELOW the ratcheted stop - hard invalidation condition is active.")
+    if plan["r_multiple"] is not None:
+        print(f"Position is at {plan['r_multiple']:.2f}R (risk units locked in so far)")
+    print(f"Action: {plan['action']}")
+    for r in plan["rules"]:
+        print(f"  RULE: {r}")
+    push_context(f"Built exit plan for {args.symbol.upper()}")
+    return 0
+
+
+def handle_risk(args) -> int:
+    from finance.exits import portfolio_risk
+    from finance.portfolio import load_portfolio
+    from finance.stock_data import fetch_daily
+
+    try:
+        holdings = load_portfolio()
+    except Exception as e:
+        print(f"Error loading portfolio: {e}", file=sys.stderr)
+        return 1
+    if not holdings:
+        print("Portfolio is empty; nothing to assess.")
+        return 0
+    frames = {}
+    for h in holdings:
+        sym = h["symbol"].upper()
+        try:
+            frames[sym] = fetch_daily(sym, period="1y")
+        except Exception as e:
+            print(f"Error fetching {sym}: {e}", file=sys.stderr)
+            return 1
+    try:
+        risk = portfolio_risk(holdings, frames)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    print("=== Portfolio risk ===")
+    print(f"Book value: ${risk['total_value']:,.2f} | as of {risk['as_of'][:10]}")
+    for p in risk["positions"]:
+        print(
+            f"  {p['symbol']:<6} weight {p['weight']*100:5.1f}% | stop {p['stop']:>9.2f} | "
+            f"open risk ${p['open_risk_dollars']:>8,.2f} ({p['open_risk_pct']:.2f}%)"
+        )
+    print(f"Portfolio heat: {risk['portfolio_heat_pct']:.2f}% (cap {risk['heat_cap_pct']:g}%)")
+    print(f"95% daily VaR: {risk['var95_daily']*100:.2f}% = ${risk['var95_daily_dollars']:,.2f}")
+    for w in risk["warnings"]:
+        print(f"  WARN: {w}")
+    push_context("Ran portfolio risk assessment")
+    return 0
+
+
+# Earnings analyst CLI handler
+def handle_earnings(args) -> int:
+    from finance.earnings import earnings_report
+
+    try:
+        report = earnings_report(args.symbol)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+    s, r = report["surprises"], report["revisions"]
+    print(f"=== Earnings analyst: {report['symbol']} ===")
+    streak_note = (
+        f"{s['streak']:+d} in a row ({'beats' if s['streak'] > 0 else 'misses'})"
+        if s["streak"] != 0
+        else "no active streak"
+    )
+    print(
+        f"Surprises ({s['quarters']} qtrs): beats {s['beats']} / misses {s['misses']} "
+        f"(rate {s['beat_rate']*100:.0f}%) | streak: {streak_note} | avg surprise {s['avg_surprise_pct']*100:+.1f}%"
+    )
+    for row in s["rows"]:
+        pct = f"{row['surprise_pct']:+.1f}%" if row["surprise_pct"] is not None else "n/a"
+        print(f"  {row['quarter'][:10]:<12} est {row['estimate']:>8.2f}  act {row['actual']:>8.2f}  {pct:>7}")
+    print(f"Revision trend (90d): {r['verdict']} (ups {r['ups']} / downs {r['downs']})")
+    for rev in r["revisions"]:
+        pct = f"{rev['change_pct']:+.1f}%" if rev["change_pct"] is not None else "n/a"
+        print(f"  {rev['horizon']:<8} now {rev['now']:>8.2f}  90d-ago {rev['past_90d']:>8.2f}  {pct:>7} ({rev['direction']})")
+    if report["next_earnings_date"]:
+        print(f"Next earnings: {report['next_earnings_date']}")
+        b = report["blackout"] or {}
+        if b.get("in_blackout"):
+            print("  Status: IN earnings blackout window (check_earnings_blackout).")
+        else:
+            print("  Status: outside the 5-day blackout window.")
+    else:
+        print("Next earnings: unknown")
+    print("\nReport only - not advice; blackout gates & risk guardrails still govern real money.")
+    push_context(f"Earnings analyst report for {report['symbol']}")
+    return 0
+
+
 # Market CLI handlers
 def handle_market_quote(args) -> int:
     try:
@@ -292,6 +512,113 @@ def handle_portfolio_list(args) -> int:
     return 0
 
 
+def _fetch_current_prices(positions: list) -> dict:
+    """Fetch current prices for held symbols (live quote, daily-close fallback).
+
+    Missing prices are reported and omitted - callers must fail loudly rather
+    than value a holding at zero.
+    """
+    current_prices = {}
+    import yfinance as yf
+
+    tickers = yf.Tickers(" ".join(p["symbol"] for p in positions))
+    for p in positions:
+        sym = p["symbol"]
+        info = tickers.tickers[sym].info
+        price = info.get("regularMarketPrice") or info.get("currentPrice") or info.get("previousClose")
+        if price:
+            current_prices[sym] = float(price)
+        else:
+            # Fallback to latest adjusted daily close if price is missing
+            df = fetch_daily(sym)
+            if not df.empty:
+                current_prices[sym] = float(df.iloc[-1]["adjusted_close"])
+            else:
+                print(f"Warning: No price data for {sym}, skipping.", file=sys.stderr)
+    return current_prices
+
+
+def _read_hurdle_rate() -> tuple[float | None, str | None]:
+    """Read the cash-floor rate from long-term memory.
+
+    Returns (rate, error). The rate is stored as an annual percentage, e.g.
+    "4.0" means 4.0%/yr. Set it with:
+        finance memory remember hurdle_rate 4.0
+    """
+    raw = recall("hurdle_rate")
+    if raw is None or str(raw).strip() == "":
+        return None, (
+            "No hurdle rate set. Store the cash floor you want to beat with:\n"
+            "    finance memory remember hurdle_rate 4.0"
+        )
+    try:
+        rate = float(str(raw).strip().rstrip("%"))
+    except (TypeError, ValueError):
+        return None, (
+            f"Stored hurdle_rate {raw!r} is not a number. Fix it with:\n"
+            "    finance memory remember hurdle_rate 4.0"
+        )
+    if rate <= 0 or rate > 100:
+        return None, (
+            f"Stored hurdle_rate {rate:g}% is out of range (0-100). Fix it with:\n"
+            "    finance memory remember hurdle_rate 4.0"
+        )
+    return rate, None
+
+
+def handle_portfolio_hurdle(args) -> int:
+    """Compare portfolio performance against the stored cash floor, in dollars."""
+    try:
+        positions = load_portfolio()
+        if not positions:
+            print("No portfolio positions recorded yet.")
+            return 0
+
+        rate = getattr(args, "rate", None)
+        if rate is None:
+            rate, error = _read_hurdle_rate()
+            if error:
+                print(error, file=sys.stderr)
+                return 1
+        else:
+            rate = float(rate)
+
+        current_prices = _fetch_current_prices(positions)
+        transactions = load_transactions()
+        report = hurdle_report(positions, current_prices, transactions, rate)
+        print(render_hurdle_report(report))
+        return 0
+    except Exception as e:
+        print(f"Error calculating hurdle comparison: {e}", file=sys.stderr)
+        return 1
+
+
+def handle_wrappers(args) -> int:
+    """Compare ETF wrappers for one sector across providers."""
+    try:
+        deployable = float(getattr(args, "deployable", 0) or 0)
+        if deployable <= 0:
+            # Default to the cash actually available: settled cash plus the
+            # market value of the (single-stock) position most likely to be
+            # exited. Callers can pass --deployable explicitly.
+            from finance.portfolio import load_portfolio
+
+            positions = load_portfolio()
+            cash = get_summary().get("balance", 0.0)
+            deployable = cash
+            if positions:
+                deployable += sum(
+                    float(p["shares"]) * float(p["cost_basis"]) for p in positions
+                )
+        report = compare_wrappers(args.sector, deployable)
+        print(render_wrapper_report(report))
+        push_context(f"Compared {report['sector']} ETF wrappers")
+        return 0
+    except Exception as e:
+        print(f"Error comparing wrappers: {e}", file=sys.stderr)
+        return 1
+
+
 def handle_portfolio_summary(args) -> int:
     try:
         positions = load_portfolio()
@@ -300,22 +627,7 @@ def handle_portfolio_summary(args) -> int:
             return 0
 
         # Fetch current prices for all held symbols
-        current_prices = {}
-        import yfinance as yf
-        tickers = yf.Tickers(" ".join(p["symbol"] for p in positions))
-        for p in positions:
-            sym = p["symbol"]
-            info = tickers.tickers[sym].info
-            price = info.get("regularMarketPrice") or info.get("currentPrice") or info.get("previousClose")
-            if price:
-                current_prices[sym] = float(price)
-            else:
-                # Fallback to latest adjusted daily close if price is missing
-                df = fetch_daily(sym)
-                if not df.empty:
-                    current_prices[sym] = float(df.iloc[-1]["adjusted_close"])
-                else:
-                    print(f"Warning: No price data for {sym}, skipping.", file=sys.stderr)
+        current_prices = _fetch_current_prices(positions)
 
         metrics = calculate_portfolio_metrics(positions, current_prices)
 
@@ -328,6 +640,19 @@ def handle_portfolio_summary(args) -> int:
         print("-" * 68)
         for item in metrics["positions"]:
             print(f"{item['symbol']:<8} | {item['shares']:<8.2f} | ${item['cost_basis']:<9.2f} | ${item['current_price']:<9.2f} | ${item['current_value']:<9.2f} | ${item['pnl']:<9.2f} ({item['pnl_pct']:+.2f}%)")
+
+        # Hurdle-rate block: isolated so a failure here never degrades the
+        # valuation summary above.
+        try:
+            rate, error = _read_hurdle_rate()
+            if error:
+                print(f"\n[Hurdle comparison skipped: {error.splitlines()[0]}]")
+            else:
+                transactions = load_transactions()
+                report = hurdle_report(positions, current_prices, transactions, rate)
+                print(render_hurdle_report(report))
+        except Exception as e:
+            print(f"\n[Hurdle comparison unavailable: {e}]", file=sys.stderr)
 
         push_context("Viewed portfolio valuation summary")
         return 0
@@ -736,25 +1061,151 @@ def handle_strategy_backtest(args) -> int:
         return 1
 
 
-def handle_stock_screen(args) -> int:
+def _stage_screened_candidate(symbol: str, args) -> int:
+    """Compliance hook: stage a screened name into paper trading (rule: paper first).
+
+    Enforces the 25% single-stock concentration cap against current
+    holdings value BEFORE staging, so the screener can never become a
+    back door around the guardrails. Staging is paper-only - real capital
+    moves through the regular portfolio workflow.
+    """
+    from finance.risk_guardrails import validate_position_size
+
+    symbol = symbol.upper().strip()
+    dollars = float(getattr(args, "dollars", 100.0) or 100.0)
+    if dollars <= 0:
+        print("--dollars must be positive.", file=sys.stderr)
+        return 1
+
+    # Portfolio value for the cap check: holdings market value only
+    # (cash is excluded, which is the conservative direction for caps).
     try:
-        watchlist = ["SPY", "DIA", "QQQ", "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "TSLA", "META"]
-        print(f"Screening stock universe across {len(watchlist)} symbols...")
-        stock_data = {}
-        for sym in watchlist:
-            try:
-                stock_data[sym] = fetch_daily(sym)
-            except Exception:
-                pass
+        positions = load_portfolio()
+        prices = _fetch_current_prices(positions) if positions else {}
+        total = sum(
+            float(p.get("shares") or 0.0) * float(prices.get(str(p.get("symbol", "")).upper()) or 0.0)
+            for p in positions
+        )
+    except Exception as e:  # noqa: BLE001 - fail loud, never stage blind
+        print(f"Cannot verify concentration cap ({e}); not staging.", file=sys.stderr)
+        return 1
+    if total <= 0:
+        print("No valued holdings; cannot verify 25% cap. Not staging.", file=sys.stderr)
+        return 1
 
-        results = score_stocks(stock_data)
-        print("=== Multi-Factor Stock Screener (Momentum & Volatility) ===")
-        print(f"{'Rank':<5} | {'Ticker':<8} | {'Price':<10} | {'3M Mom':<10} | {'1M Mom':<10} | {'Vol':<10} | {'Score'}")
-        print("-" * 72)
-        for i, item in enumerate(results, 1):
-            print(f"{i:<5} | {item['ticker']:<8} | ${item['latest_price']:<9.2f} | {item['momentum_3m']:<+9.2f}% | {item['momentum_1m']:<+9.2f}% | {item['annualized_volatility']:<9.2f}% | {item['composite_score']:<.2f}")
+    allowed = validate_position_size(dollars, total, max_position_pct=25.0)
+    if allowed <= 0:
+        print(
+            f"Cap check: ${dollars:.2f} would breach the 25% single-stock cap "
+            f"(portfolio ${total:,.2f}). Not staging.",
+            file=sys.stderr,
+        )
+        return 1
+    if allowed < dollars:
+        print(
+            f"Cap check: ${dollars:.2f} exceeds 25% of ${total:,.2f}; "
+            f"clamping to ${allowed:.2f}."
+        )
+        dollars = allowed
 
-        push_context("Ran multi-factor stock screener")
+    try:
+        df = fetch_daily(symbol)
+        if df is None or df.empty:
+            print(f"No price data for {symbol}; not staging.", file=sys.stderr)
+            return 1
+        price = float(df["adjusted_close"].iloc[-1])
+        result = stage_for_paper_trade(
+            symbol,
+            price,
+            dollars=dollars,
+            source="screen",
+            note="staged from finance screen (paper-first gate)",
+        )
+    except Exception as e:
+        print(f"Staging failed: {e}", file=sys.stderr)
+        return 1
+
+    print(
+        f"STAGED (paper): {symbol} @ ${price:.2f} x {dollars:.2f} = "
+        f"{result.get('shares', round(dollars / price, 4))} shares"
+    )
+    print("Paper first - promote to real capital only after it proves out.")
+    return 0
+
+
+def handle_stock_screen(args) -> int:
+    """Broader-market screener: sector/purpose filters + actionability split."""
+    try:
+        from finance.stock_screener import screen
+
+        sector = getattr(args, "sector", None)
+        purpose = getattr(args, "purpose", None)
+        limit = int(getattr(args, "limit", 10) or 10)
+        verbose = bool(getattr(args, "verbose", False))
+
+        result = screen(sector=sector, purpose=purpose, limit=limit)
+        counts = result["counts"]
+        params = result["params"]
+
+        print("=== Broader-Market Stock Screener (momentum + GARP + purpose) ===")
+        scope = params["sector"] or "all sectors"
+        print(
+            f"Scope: {scope} | universe {counts['symbols_requested']} | "
+            f"priced {counts['priced']} | scored {counts['scored']}"
+        )
+        print(
+            f"Actionable {counts['presented']} | held {counts['held']} | "
+            f"hurdle {params['hurdle_rate']:g}%/yr"
+            + (f" | purpose={params['purpose']}" if params["purpose"] else "")
+        )
+        print()
+
+        def _line(item, rank):
+            tags = ",".join(item.get("purpose_tags") or []) or "-"
+            cagr = item.get("expected_return_pct")
+            cagr_txt = f"{cagr:+.1f}%" if cagr is not None else "n/a"
+            return (
+                f"{rank:<4} {item['symbol']:<7} {str(item.get('sector') or '-'):<22} "
+                f"${item['latest_price']:<9.2f} 3M {item['momentum_3m']:+7.2f}% "
+                f"2Y CAGR {cagr_txt:>8} score {item['composite_score']:>7.1f} [{tags}]"
+            )
+
+        rows = result["rows"]
+        if rows:
+            print("--- ACTIONABLE (purpose-tagged AND clears the hurdle) ---")
+            for i, item in enumerate(rows, 1):
+                print(_line(item, i))
+        else:
+            print("No actionable candidates this run.")
+
+        held = result["held"]
+        if held and verbose:
+            print(f"--- HELD (retained, not presented; {len(held)}) ---")
+            for item in held:
+                reasons = (
+                    ",".join(item.get("actionability", {}).get("reasons") or [])
+                    or "unspecified"
+                )
+                print(_line(item, "-") + f"  held: {reasons}")
+        elif held:
+            print(
+                f"({len(held)} candidate(s) held - not actionable; "
+                "rerun with --verbose to inspect)"
+            )
+
+        if counts.get("no_fundamentals"):
+            print(
+                f"({counts['no_fundamentals']} symbol(s) held: no fundamentals; "
+                "use --verbose)"
+            )
+        print()
+        print(result["compliance"])
+
+        stage = getattr(args, "stage", None)
+        if stage:
+            return _stage_screened_candidate(stage, args)
+
+        push_context("Ran broader-market stock screener")
         return 0
     except Exception as e:
         print(f"Error running screener: {e}", file=sys.stderr)
@@ -1306,6 +1757,65 @@ def handle_prune_backtest(args) -> int:
     return 0
 
 
+def handle_paper_rails(args) -> int:
+    """Audit open paper tickets against the automated exit rails (ep#38)."""
+    from finance.paper_rails import evaluate_paper_book
+
+    def fetch_info(sym):
+        try:
+            from finance.pruner import fetch_ticker_info
+
+            return fetch_ticker_info(sym)
+        except Exception:  # noqa: BLE001 - fundamentals are optional
+            return None
+
+    try:
+        result = evaluate_paper_book(fetch_info=fetch_info)
+    except Exception as e:
+        print(f"Error evaluating paper rails: {e}", file=sys.stderr)
+        return 1
+
+    print("=== Paper Exit Rails (paper book only - no real money) ===")
+    if not result["positions"] and not result["errors"]:
+        print("No open paper positions.")
+        return 0
+    for p in result["positions"]:
+        flags = []
+        if p["stop_breached"]:
+            flags.append(f"ATR stop breached (stop {p['stop']:.2f})")
+        if p["fast_veto_reasons"]:
+            flags.append("fast veto: " + ", ".join(p["fast_veto_reasons"]))
+        if p["fundamental_veto_reasons"]:
+            flags.append("fundamental: " + ", ".join(p["fundamental_veto_reasons"]))
+        held = f"{p['days_held']}d" if p["days_held"] is not None else "n/a"
+        print(
+            f"  {p['symbol']:<6} {p['status']:<9} entry {p['avg_price']:>8.2f} "
+            f"now {p['price']:>8.2f} | P/L {p['pnl']:>+8.2f} ({p['pnl_pct']:>+6.2f}%) "
+            f"| held {held:>6}"
+        )
+        for flag in flags:
+            print(f"      -> {flag}")
+        if not p["fundamentals_checked"]:
+            print("      (fundamentals not evaluated)")
+    if result["drops"]:
+        print(f"DROP (rail breached): {', '.join(result['drops'])}")
+    if result["time_box"]:
+        print(f"TIME BOX ({90}d): {', '.join(result['time_box'])} - renew or close")
+    print(f"HOLD: {', '.join(result['holds']) or 'none'}")
+    print("Manual rails (not judged here):")
+    for rail, desc in result["manual_rails"].items():
+        print(f"  {rail}: {desc}")
+    if result["errors"]:
+        print(f"Errors: {len(result['errors'])}")
+        for err in result["errors"]:
+            print(f"  {err['symbol']}: {err['error']}")
+    push_context(
+        f"Paper rails audit: {len(result['drops'])} drop, "
+        f"{len(result['holds'])} hold, {len(result['errors'])} errors"
+    )
+    return 0
+
+
 def handle_hunt(args) -> int:
     try:
         result = run_hunt(top_n=args.top_sectors, size=args.size)
@@ -1317,12 +1827,16 @@ def handle_hunt(args) -> int:
     sectors = ", ".join(
         f"{s['symbol']} ({s['classification']})" for s in result["top_sectors"]
     )
-    print(f"Top sectors: {sectors}")
+    print(f"Top sectors (context only - all sectors screened): {sectors}")
     print(
         f"Candidates screened: {result['candidates_screened']} "
         f"(after prune filter: {result['candidates_after_prune_filter']})"
     )
     print(f"Qualified: {len(result['qualified'])}")
+
+    def _pct(value) -> str:
+        return f"{value:.1%}" if value is not None else "n/a"
+
     for c in result["qualified"]:
         gate = c["etf_gate"]
         garp = c["garp"]
@@ -1331,8 +1845,9 @@ def handle_hunt(args) -> int:
             f"sector={c['sector']} etf={c['etf']}"
         )
         print(
-            f"         sharpe {gate['symbol_sharpe']} vs {gate['etf_sharpe']} | "
-            f"cagr {gate['symbol_cagr']:.1%} vs {gate['etf_cagr']:.1%} | "
+            f"         sharpe {gate['symbol_sharpe']} vs {gate['best_etf_sharpe']} "
+            f"({gate['best_etf']}) | "
+            f"6M ann. {_pct(gate.get('symbol_cagr'))} vs {_pct(gate.get('best_etf_cagr'))} | "
             f"PEG {garp['peg_ratio']}"
         )
     print(f"Rejected: {result['rejected_count']}")
@@ -1345,9 +1860,7 @@ def handle_hunt(args) -> int:
             top = result["qualified"][0]
             price = top["momentum"]["close"]
             try:
-                ledger = stage_for_paper_trade(
-                    top["symbol"], price, dollars=args.dollars
-                )
+                ledger = stage_for_paper_trade(top["symbol"], price, dollars=args.dollars)
                 shares = ledger.get("shares", "?") if isinstance(ledger, dict) else "?"
                 print(
                     f"Staged {top['symbol']} in paper trading: {shares} sh "
@@ -1472,6 +1985,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sum_parser = portfolio_subparsers.add_parser("summary", help="Show portfolio valuation and P&L summary")
     p_sum_parser.set_defaults(func=handle_portfolio_summary)
 
+    p_hurdle_parser = portfolio_subparsers.add_parser(
+        "hurdle",
+        help="Compare portfolio performance against the cash floor (stored hurdle_rate), in dollars",
+    )
+    p_hurdle_parser.add_argument(
+        "--rate",
+        type=float,
+        help="Override the stored hurdle rate for this run (annual percent, e.g. 4.0)",
+    )
+    p_hurdle_parser.set_defaults(func=handle_portfolio_hurdle)
+
     p_analyze_parser = portfolio_subparsers.add_parser("analyze", help="Detailed portfolio analysis with beta, yield, and risk metrics")
     p_analyze_parser.set_defaults(func=handle_portfolio_analyze)
 
@@ -1532,8 +2056,52 @@ def build_parser() -> argparse.ArgumentParser:
     bt_parser.add_argument("--slow", type=int, default=50, help="Slow SMA window (default 50)")
     bt_parser.set_defaults(func=handle_strategy_backtest)
 
-    # screen subcommand
-    screen_parser = subparsers.add_parser("screen", help="Screen stock universe using multi-factor model (Momentum & Volatility)")
+    # screen subcommand (broader-market: sector universe + purpose tags + actionability)
+    screen_parser = subparsers.add_parser(
+        "screen",
+        help="Screen the broader market by sector/purpose (momentum + GARP + purpose tags)",
+    )
+    screen_parser.add_argument(
+        "--sector",
+        choices=[
+            "Technology",
+            "Financial Services",
+            "Healthcare",
+            "Energy",
+            "Industrials",
+            "Consumer Defensive",
+            "Consumer Cyclical",
+            "Utilities",
+            "Real Estate",
+            "Basic Materials",
+            "Communication Services",
+        ],
+        help="Restrict the universe to one sector",
+    )
+    screen_parser.add_argument(
+        "--purpose",
+        choices=["value", "wealth", "safety"],
+        help="Present only candidates carrying this purpose tag",
+    )
+    screen_parser.add_argument(
+        "--limit", type=int, default=10, help="Max actionable rows to present (default 10)"
+    )
+    screen_parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Also show held (non-actionable) candidates and why they are held",
+    )
+    screen_parser.add_argument(
+        "--stage",
+        metavar="SYM",
+        help="Stage a symbol into the PAPER ledger after the 25%% cap check",
+    )
+    screen_parser.add_argument(
+        "--dollars",
+        type=float,
+        default=100.0,
+        help="Paper notional for --stage (default 100; clamped to the 25%% cap)",
+    )
     screen_parser.set_defaults(func=handle_stock_screen)
 
     # report subcommand
@@ -1603,6 +2171,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rank sector ETFs by relative strength vs SPY with macro regime overlay",
     )
     sr_parser.set_defaults(func=handle_sector_rotation)
+
+    # wrappers subcommand (cross-provider ETF wrapper comparison)
+    wrappers_parser = subparsers.add_parser(
+        "wrappers",
+        help="Compare ETF wrappers for one sector across providers (price granularity, heat, fees, index breadth)",
+    )
+    wrappers_parser.add_argument(
+        "sector",
+        help="Sector name, e.g. Healthcare, Consumer Staples, Technology, Energy",
+    )
+    wrappers_parser.add_argument(
+        "--deployable",
+        type=float,
+        help="Cash available for the position (default: settled cash + cost basis of held positions)",
+    )
+    wrappers_parser.set_defaults(func=handle_wrappers)
+
+    # paper-rails subcommand (paper exit rails audit)
+    rails_parser = subparsers.add_parser(
+        "paper-rails",
+        help="Audit open paper tickets against the exit rails (ATR stop, fast veto, fundamental veto)",
+    )
+    rails_parser.set_defaults(func=handle_paper_rails)
 
     # hunt subcommand
     hunt_parser = subparsers.add_parser(
@@ -1688,6 +2279,67 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ing_parser.add_argument("path", help="Path to the report file")
     ing_parser.set_defaults(func=handle_ingest)
+
+    # alert subcommand
+    alert_parser = subparsers.add_parser(
+        "alert", help="Price alerts: above/below threshold triggers"
+    )
+    alert_subparsers = alert_parser.add_subparsers(dest="alert_command", required=True)
+
+    al_add = alert_subparsers.add_parser("add", help="Add a price alert")
+    al_add.add_argument("symbol", help="Ticker symbol (e.g., SPY)")
+    al_add.add_argument("direction", choices=["above", "below"], help="Trigger direction")
+    al_add.add_argument("price", type=float, help="Threshold price")
+    al_add.add_argument("--note", default="", help="Optional note")
+    al_add.add_argument("--expires", default=None, help="Optional expiry date (YYYY-MM-DD)")
+    al_add.set_defaults(func=handle_alert_add)
+
+    al_list = alert_subparsers.add_parser("list", help="List alerts")
+    al_list.add_argument("--all", action="store_true", help="Include triggered alerts")
+    al_list.set_defaults(func=handle_alert_list)
+
+    al_check = alert_subparsers.add_parser(
+        "check", help="Evaluate un-triggered alerts against current prices"
+    )
+    al_check.set_defaults(func=handle_alert_check)
+
+    al_rm = alert_subparsers.add_parser("rm", help="Remove an alert by id")
+    al_rm.add_argument("id", type=int, help="Alert id")
+    al_rm.set_defaults(func=handle_alert_remove)
+
+    # insider subcommand
+    insider_parser = subparsers.add_parser(
+        "insider",
+        help="Insider & congressional trading report (research only, NOT financial advice)",
+    )
+    insider_parser.add_argument("symbol", help="Ticker symbol (e.g., NVDA)")
+    insider_parser.add_argument(
+        "--no-congress", action="store_true", help="Skip congressional disclosures"
+    )
+    insider_parser.set_defaults(func=handle_insider)
+
+    # exit subcommand (exit planner)
+    exit_parser = subparsers.add_parser(
+        "exit", help="Exit planner: ratcheting ATR stop plan (stop, invalidation, open risk)"
+    )
+    exit_parser.add_argument("symbol", help="Ticker symbol")
+    exit_parser.add_argument("--shares", type=float, default=None, help="Share count (default: portfolio)")
+    exit_parser.add_argument("--cost", type=float, default=None, help="Cost basis per share (default: portfolio)")
+    exit_parser.add_argument("--atr", type=float, default=3.0, help="ATR multiple for the stop (default 3.0)")
+    exit_parser.set_defaults(func=handle_exit)
+
+    # risk subcommand (portfolio risk manager)
+    risk_parser = subparsers.add_parser(
+        "risk", help="Risk manager: portfolio heat, per-position open risk, 95% VaR, caps"
+    )
+    risk_parser.set_defaults(func=handle_risk)
+
+    # earnings subcommand (earnings analyst)
+    earnings_parser = subparsers.add_parser(
+        "earnings", help="Earnings analyst: surprise history, revision trend, blackout status"
+    )
+    earnings_parser.add_argument("symbol", help="Ticker symbol")
+    earnings_parser.set_defaults(func=handle_earnings)
 
     return parser
 

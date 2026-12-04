@@ -81,6 +81,21 @@ organized by feature area, with an explanation of what each does.
       Fetches current market prices for every held position and
       displays the portfolio valuation, unrealized profit/loss (P&L),
       and P&L percentage for each holding and the total portfolio.
+      Also appends the hurdle-rate comparison against the stored cash
+      floor (see "finance portfolio hurdle").
+
+  finance portfolio hurdle [--rate 4.0]
+      Compares the portfolio against the cash floor in real dollars:
+      actual dollars earned (P&L + cash dividends received) versus what
+      the same capital would have earned in cash at the floor rate over
+      the same holding period, plus the spread and the annualized rate.
+      The floor rate is read from long-term memory ("hurdle_rate", an
+      annual percentage); set it with:
+          finance memory remember hurdle_rate 4.0
+      --rate overrides the stored value for a single run. A symbol whose
+      ledger purchases do not reconcile to portfolio.json is excluded
+      from the comparison and reported as a warning - never valued at
+      zero.
 
   finance optimize --rf 0.04
       Runs Modern Portfolio Theory (Mean-Variance Optimization) on
@@ -88,6 +103,20 @@ organized by feature area, with an explanation of what each does.
       weights that maximize the Sharpe ratio. The --rf flag sets the
       annualized risk-free rate (default 0.04 = 4%). Outputs expected
       annual return, volatility, Sharpe ratio, and optimal weights.
+
+  finance wrappers SECTOR [--deployable AMOUNT]
+      Compares the sector ETF wrappers available across providers
+      (State Street/SPDR, Vanguard, Fidelity, iShares, First Trust) for
+      one sector, e.g. "finance wrappers Healthcare". Per wrapper it
+      reports price, whole shares affordable, cash stranded as idle
+      money (ranked first), heat per $1,000 deployed, expense ratio,
+      yield, bid/ask spread, and index breadth/concentration. Heat per
+      dollar is the same for every wrapper in a sector (it is driven by
+      the sector's ATR); what differs is capital efficiency - a higher
+      share price strands more cash against the hurdle rate. Read-only
+      research: it never sizes a position or touches the ledger.
+      --deployable defaults to settled cash plus cost basis of held
+      positions.
 
 
 -----------------------------------------------------------------

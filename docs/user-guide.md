@@ -25,11 +25,14 @@ Before using the tool, you need to install the Python package locally in your en
 
 ### Step-by-Step Instructions
 Open your terminal in the project root directory and run:
-```bash
+```
 pip install -e .[dev]
 ```
+The `finance ...` commands in this guide are shell-agnostic: they run
+identically in **PowerShell** (the Windows default), cmd, and Git Bash.
+Only environment-variable syntax differs - see §2.
 To verify installation:
-```bash
+```
 finance --version
 ```
 
@@ -65,19 +68,19 @@ This section allows you to log and monitor personal income and expense transacti
 
 ### Step-by-Step Instructions
 * **Add Income:**
-  ```bash
+  ```
   finance add income 5000.00 "Salary" --date 2026-09-01
   ```
 * **Add Expense:**
-  ```bash
+  ```
   finance add expense 1200.00 "Rent" --date 2026-09-02
   ```
 * **List All Transactions:**
-  ```bash
+  ```
   finance list
   ```
 * **View Financial Summary:**
-  ```bash
+  ```
   finance summary
   ```
 
@@ -90,11 +93,11 @@ Track live quotes and conduct deep technical indicator analysis (Simple Moving A
 
 ### Step-by-Step Instructions
 * **Get a Real-Time Quote:**
-  ```bash
+  ```
   finance market quote SPY
   ```
 * **Run Technical Indicator Analysis:**
-  ```bash
+  ```
   finance market analyze AAPL
   ```
   *(Calculates 20, 50, and 200-day SMAs, 14-day RSI with overbought/oversold signals, annualized volatility, and overall trend score).*
@@ -108,23 +111,35 @@ Track your stock holdings, cost basis, unrealized P&L, and market valuations (`p
 
 ### Step-by-Step Instructions
 * **Add a Stock Position:**
-  ```bash
+  ```
   finance portfolio add SPY 10 400.00
   finance portfolio add AAPL 15 180.00
   ```
 * **List Positions:**
-  ```bash
+  ```
   finance portfolio list
   ```
 * **View Valuation & P&L Summary:**
-  ```bash
+  ```
   finance portfolio summary
   ```
+* **Compare Against Your Cash Floor (Hurdle Rate):**
+  ```
+  finance memory remember hurdle_rate 4.0   # set the cash floor once
+  finance portfolio hurdle                    # actual $ vs floor $ in dollars
+  ```
+  *(Shows what the book actually earned in dollars — P&L plus cash dividends — against what the same capital would have earned in cash at the floor rate over the same holding period, with the spread and annualized rate. Figures below 12 months are flagged PROVISIONAL.)*
 * **Run MPT Portfolio Optimization:**
-  ```bash
+  ```
   finance optimize --rf 0.04
   ```
   *(Calculates expected annual return, annualized volatility, and optimal percentage weights for your holdings).*
+* **Compare Sector ETF Wrappers Across Providers:**
+  ```
+  finance wrappers Healthcare
+  finance wrappers Technology --deployable 1000
+  ```
+  *(Read-only research: compares SPDR/Vanguard/Fidelity/iShares wrappers for one sector on share price and the cash it would strand as idle money (the one lever that reliably pays at small sizes), plus heat per $1,000, expense ratio, yield, spread, and index breadth. Never sizes a position or touches the ledger.)*
 
 ---
 
@@ -135,7 +150,7 @@ Test trading strategies (such as Simple Moving Average crossovers) against histo
 
 ### Step-by-Step Instructions
 * **Run SMA Crossover Backtest:**
-  ```bash
+  ```
   finance backtest SPY --fast 20 --slow 50
   ```
 
@@ -148,7 +163,7 @@ Screens a universe of top stocks across multiple quantitative factors (3-month m
 
 ### Step-by-Step Instructions
 * **Run Screener:**
-  ```bash
+  ```
   finance screen
   ```
 
@@ -161,11 +176,11 @@ Pulls key macroeconomic indicators from the Federal Reserve Economic Data (FRED)
 
 ### Step-by-Step Instructions
 * **View Core Macro Dashboard (Fed Funds Rate, 10-Year Treasury Yield, CPI Inflation, Unemployment):**
-  ```bash
+  ```
   finance macro overview
   ```
 * **Query Any Custom FRED Series ID:**
-  ```bash
+  ```
   finance macro series DGS10
   ```
 
@@ -178,7 +193,7 @@ Compiles a consolidated briefing report combining macroeconomic indicators, mark
 
 ### Step-by-Step Instructions
 * **Generate Market Briefing:**
-  ```bash
+  ```
   finance report
   ```
 
@@ -191,11 +206,11 @@ The **wrap-up** command concludes your working session by summarizing financial 
 
 ### Step-by-Step Instructions
 * **Execute Session Wrap-Up:**
-  ```bash
+  ```
   finance wrap-up
   ```
 * **Manage In-Context Memory:**
-  ```bash
+  ```
   finance memory show
   finance memory remember risk_profile "moderate"
   finance memory recall
