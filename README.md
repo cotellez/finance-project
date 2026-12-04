@@ -2,15 +2,20 @@
 
 A simple personal finance tracking command-line utility with a market-intelligence suite.
 
+> **Shells:** the commands below are shell-agnostic - they invoke the `finance`
+> executable (or `python -m finance.cli`) and work identically in PowerShell
+> (the Windows default), cmd, and Git Bash. Only environment-variable syntax
+> differs; see `docs/user-guide.md` §2.
+
 ## Install
 
-```bash
+```
 pip install -e .[dev]
 ```
 
 ## Usage
 
-```bash
+```
 # Add an income transaction
 finance add income 1500.00 "Salary" --date 2026-09-01
 
@@ -26,7 +31,7 @@ finance summary
 
 ### Market intelligence
 
-```bash
+```
 finance quote SPY                 # market quotes
 finance price SPY                 # price history & indicators
 
@@ -60,13 +65,19 @@ disable optional sections.
 
 Run tests with pytest (fully offline):
 
-```bash
+```
 python -m pytest
 ```
 
 Commits are gated by `.githooks/pre-commit`, which runs the full offline
-suite and blocks the commit if anything fails. Install it once per clone:
+suite and blocks the commit if anything fails. Install it once per clone
+(Git runs the hook through its bundled `sh`, so the file itself stays a
+POSIX script):
 
-```bash
+```
+# PowerShell
+Copy-Item .githooks/pre-commit .git/hooks/pre-commit
+
+# Git Bash
 cp .githooks/pre-commit .git/hooks/pre-commit
 ```

@@ -402,11 +402,20 @@ def test_toast_escapes_quotes():
     assert "it''s fine" in seen["cmd"][-1]
 
 
-def test_bat_launcher_content():
-    text = (ROOT / "daily_review.bat").read_text(encoding="utf-8", errors="replace")
-    assert "py -3 scripts\\daily_review.py" in text
-    assert "PYTHONIOENCODING=utf-8" in text
-    assert "finance-project" in text
+def test_no_legacy_bat_launcher_with_hardcoded_user_path():
+    # The retired .bat hardcoded C:\Users\dcatsuser\... (the old PC's user)
+    # and `py -3`; it was dead on this machine and duplicated the Task
+    # Scheduler job. Launchers are now absolute-path Python actions
+    # (AGENTS.md rule 15) - no repo-local shell wrapper should reappear.
+    assert not (ROOT / "daily_review.bat").exists()
+
+
+def test_scheduled_task_repair_uses_absolute_interpreter():
+    text = (ROOT / "scripts" / "fix_scheduled_tasks.ps1").read_text(encoding="utf-8")
+    assert "Python312\\python.exe" in text
+    assert "-X utf8" in text
+    assert "DisallowStartIfOnBatteries = $false" in text
+    assert "StartWhenAvailable = $true" in text
 
 
 # ---------------------------------------------------------------------------
