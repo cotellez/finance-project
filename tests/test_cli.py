@@ -1,5 +1,7 @@
 """Tests for finance CLI."""
 
+import argparse
+
 import pytest
 from finance.cli import add_transaction, get_summary, load_transactions
 
@@ -235,3 +237,27 @@ def test_handle_stock_screen_renders_actionable_and_held(capsys, monkeypatch):
     assert "AAA" in out and "BBB" in out
     assert "no_fundamentals" in out
     assert "RESEARCH_ONLY" in out
+
+
+def _iter_parsers(parser):
+    """Yield ``parser`` and every nested subparser beneath it."""
+    yield parser
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for subparser in action.choices.values():
+                yield from _iter_parsers(subparser)
+
+
+def test_help_renders_for_every_command():
+    """Regression: a bare '%' in an argparse help string crashes --help.
+
+    argparse formats each help string with ``% params``, so any literal
+    percent sign must be escaped as '%%'. Rendering the root help used to
+    raise ``ValueError: unsupported format character``.
+    """
+    from finance import cli
+
+    parsers = list(_iter_parsers(cli.build_parser()))
+    assert len(parsers) > 1  # subcommands were actually discovered
+    for parser in parsers:
+        assert parser.format_help().strip()

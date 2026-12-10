@@ -2029,8 +2029,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_reb_parser = portfolio_subparsers.add_parser("rebalance", help="Generate guardrail-compliant rebalance orders")
     p_reb_parser.add_argument("targets", nargs="+", help="Target weights as SYMBOL=WEIGHT (e.g. SCHD=0.50 NVDA=0.20 NEE=0.15 JPM=0.15)")
     p_reb_parser.add_argument("--cash", type=float, default=0.0, help="Available cash to deploy")
-    p_reb_parser.add_argument("--max-single", type=float, default=25.0, help="Max single-stock position %")
-    p_reb_parser.add_argument("--max-etf", type=float, default=90.0, help="Max ETF position %")
+    p_reb_parser.add_argument("--max-single", type=float, default=25.0, help="Max single-stock position %%")
+    p_reb_parser.add_argument("--max-etf", type=float, default=90.0, help="Max ETF position %%")
     p_reb_parser.set_defaults(func=handle_portfolio_rebalance)
 
     # macro subcommand
@@ -2330,7 +2330,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # risk subcommand (portfolio risk manager)
     risk_parser = subparsers.add_parser(
-        "risk", help="Risk manager: portfolio heat, per-position open risk, 95% VaR, caps"
+        "risk", help="Risk manager: portfolio heat, per-position open risk, 95%% VaR, caps"
     )
     risk_parser.set_defaults(func=handle_risk)
 

@@ -15,6 +15,7 @@ market_cache.db
 memory_short.json
 memory_long.json
 portfolio.json
+tax_lots.json
 paper_trading.json
 alerts.json
 budget.json
